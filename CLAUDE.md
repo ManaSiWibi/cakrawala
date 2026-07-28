@@ -115,6 +115,9 @@ Parses search syntax: `software:nginx port:443 country:US asn:15169 city:"New Yo
 - Cached per transaction (`geoCache`), so an IP appearing as both an A and an MX/NS target is looked up once
 - Returns country, continent, ASN, organization, AS domain. **The IPinfo Lite bundle has no city field**, so `hosts.city` stays NULL for IPInfo-enriched rows; existing city values are legacy MaxMind data
 - `ipinfo/go` is an API client (network call per lookup, needs a token) — not usable for local MMDB files; `maxminddb-golang` is correct here
+- IPinfo Lite ships exactly 8 fields (`network`, `country`, `country_code`, `continent`, `continent_code`, `asn`, `as_name`, `as_domain`); `asn` is text (`"AS15169"`), not numeric
+- **`IPINFO_DB` overrides `GEOIP_CITY_DB`** — configuring both silently drops city enrichment
+- IPinfo Lite is CC BY-SA 4.0 and requires attribution; see README "Attribution"
 
 ### API Notes
 - Routes: `/search`, `/host/:ip`, `/domains`, `/domains/:domain`, `/domains/:domain/subdomains`, `/health`

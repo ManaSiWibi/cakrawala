@@ -16,6 +16,11 @@ A small-scale Shodan-like service built with Go and PostgreSQL that scans, enric
    - **IPInfo Databases (Commercial/Free tier available):**
      - Download from [IPInfo Data Downloads](https://ipinfo.io/data-downloads)
      - IPInfo databases use MaxMind format and are compatible
+     - **[IPinfo Lite](https://ipinfo.io/developers/ipinfo-lite-database) is country-level only** — it carries
+       `network`, `country`, `country_code`, `continent`, `continent_code`, `asn`, `as_name`, `as_domain`
+       and **no city or region data**. Use a MaxMind City database (or a fuller IPinfo location bundle)
+       if you need `hosts.city` populated.
+     - IPinfo Lite is licensed **CC BY-SA 4.0 and requires attribution** — see [Attribution](#attribution)
 
 ## Setup
 
@@ -61,6 +66,12 @@ export ZGRAB2_PATH="zgrab2"  # Default: assumes zgrab2 is in PATH
 ```
 
 **Option 2: Using IPInfo Database (Priority over MaxMind if both are set):**
+
+> ⚠️ `IPINFO_DB` **wins over `GEOIP_CITY_DB`/`GEOIP_ASN_DB` when both are configured.** If the IPinfo file
+> is the Lite bundle, that silently drops city enrichment, because Lite has no city field — newly enriched
+> hosts get `country_code`, `continent_code`, `asn`, `organization` and `as_domain`, but `city` stays NULL.
+> Unset `IPINFO_DB` to fall back to MaxMind if city data matters more than IPinfo's ASN coverage.
+
 ```bash
 export DATABASE_URL="postgres://user:password@localhost:5432/scanbase"
 export IPINFO_DB="./ipinfo_lite.mmdb"  # Single combined database file (recommended)
@@ -198,6 +209,21 @@ go build ./cmd/api
 # Or build all at once
 for dir in cmd/*/; do go build "./$dir"; done
 ```
+
+## Attribution
+
+Cakrawala's own code is MIT (below), but the GeoIP databases it reads carry their own terms, and those
+terms follow the data — including data this project re-exposes through the search API.
+
+- **[IPinfo Lite](https://ipinfo.io/developers/ipinfo-lite-database)** (`IPINFO_DB`) is published under
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and **requires attribution**. If you
+  deploy Cakrawala with this database, credit IPinfo — e.g. "IP address data powered by
+  [IPinfo](https://ipinfo.io)". Note that ShareAlike also constrains how derived data may be redistributed.
+- **MaxMind GeoLite2** (`GEOIP_CITY_DB` / `GEOIP_ASN_DB`) has its own
+  [end-user license](https://www.maxmind.com/en/geolite2/eula) and attribution requirement.
+
+Neither obligation is satisfied automatically — a deployment that serves this data publicly needs the
+notice on the deploying side.
 
 ## License
 
