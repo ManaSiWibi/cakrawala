@@ -1,0 +1,252 @@
+{
+  ".claude/settings.local.json": {
+    "mtime": 1785223020.270903,
+    "ast_hash": "befd77a90d244f1da2581c56a09d36ed",
+    "semantic_hash": "befd77a90d244f1da2581c56a09d36ed"
+  },
+  "cmd/api/main.go": {
+    "mtime": 1762715411.0,
+    "ast_hash": "7e86f0633126e37224fe01e9dfd23b40",
+    "semantic_hash": "7e86f0633126e37224fe01e9dfd23b40"
+  },
+  "cmd/grabber/main.go": {
+    "mtime": 1762854876.0,
+    "ast_hash": "f6ecc850ebab8a2378b60588a1c59267",
+    "semantic_hash": "f6ecc850ebab8a2378b60588a1c59267"
+  },
+  "cmd/grabber/zgrab2_lib.go": {
+    "mtime": 1762705180.0,
+    "ast_hash": "3e403a47aab6e8deb7127e407a3f0d74",
+    "semantic_hash": "3e403a47aab6e8deb7127e407a3f0d74"
+  },
+  "cmd/resolver/main.go": {
+    "mtime": 1762876721.0,
+    "ast_hash": "84bdef3d6bfc4c71f8eb4d731c383fd4",
+    "semantic_hash": "84bdef3d6bfc4c71f8eb4d731c383fd4"
+  },
+  "cmd/scanner/main.go": {
+    "mtime": 1762867999.0,
+    "ast_hash": "0fc963d6211eec163a75c02cbb27c2f0",
+    "semantic_hash": "0fc963d6211eec163a75c02cbb27c2f0"
+  },
+  "go.mod": {
+    "mtime": 1762411514.0,
+    "ast_hash": "fe76e79c3974723622c1c485b3b8deba",
+    "semantic_hash": "fe76e79c3974723622c1c485b3b8deba"
+  },
+  "internal/db/pool.go": {
+    "mtime": 1762384814.0,
+    "ast_hash": "b20a8877136bfd0c5bf4ea7274834c84",
+    "semantic_hash": "b20a8877136bfd0c5bf4ea7274834c84"
+  },
+  "internal/domain/parser.go": {
+    "mtime": 1762764864.0,
+    "ast_hash": "856e9c8018645ed95c016a39b1a224e5",
+    "semantic_hash": "856e9c8018645ed95c016a39b1a224e5"
+  },
+  "internal/geoip/enricher.go": {
+    "mtime": 1762715411.0,
+    "ast_hash": "9b997c10d7a28f779ed93cc1b7964250",
+    "semantic_hash": "9b997c10d7a28f779ed93cc1b7964250"
+  },
+  "internal/models/domain.go": {
+    "mtime": 1762388327.0,
+    "ast_hash": "054eb42ee6ff2909f626287f04b17e9c",
+    "semantic_hash": "054eb42ee6ff2909f626287f04b17e9c"
+  },
+  "internal/models/host.go": {
+    "mtime": 1762715396.0,
+    "ast_hash": "28eef991fa9a69149e809535628f3a29",
+    "semantic_hash": "28eef991fa9a69149e809535628f3a29"
+  },
+  "internal/models/service.go": {
+    "mtime": 1762715411.0,
+    "ast_hash": "8e31759305e4d28df18994c5cba56466",
+    "semantic_hash": "8e31759305e4d28df18994c5cba56466"
+  },
+  "internal/query/parser.go": {
+    "mtime": 1762384814.0,
+    "ast_hash": "2c88f4ba6a878686a527f17cfd1f2c4b",
+    "semantic_hash": "2c88f4ba6a878686a527f17cfd1f2c4b"
+  },
+  "metabase_queries/all_dns_records_by_domain.sql": {
+    "mtime": 1762787853.0,
+    "ast_hash": "6b19dbea7acead4815d5f80cda2794d2",
+    "semantic_hash": "6b19dbea7acead4815d5f80cda2794d2"
+  },
+  "metabase_queries/as_organizations_count_by_tld.sql": {
+    "mtime": 1762863092.0,
+    "ast_hash": "3e44f7be00913e9de31c5e8375dc536e",
+    "semantic_hash": "3e44f7be00913e9de31c5e8375dc536e"
+  },
+  "metabase_queries/asn_organization_by_tld.sql": {
+    "mtime": 1762798262.0,
+    "ast_hash": "71ad1a91c2669743e52d24688e471df5",
+    "semantic_hash": "71ad1a91c2669743e52d24688e471df5"
+  },
+  "metabase_queries/asn_organization_by_tld_detailed.sql": {
+    "mtime": 1762655461.0,
+    "ast_hash": "f8b8e898b1b01586fb287f359bc6bca7",
+    "semantic_hash": "f8b8e898b1b01586fb287f359bc6bca7"
+  },
+  "metabase_queries/domains_by_organization.sql": {
+    "mtime": 1762658399.0,
+    "ast_hash": "1f95051f240903bbcdbdcd781add5002",
+    "semantic_hash": "1f95051f240903bbcdbdcd781add5002"
+  },
+  "metabase_queries/domains_by_organization_detailed.sql": {
+    "mtime": 1762667607.0,
+    "ast_hash": "948e9a6da304ea6f209a3c9839605b2e",
+    "semantic_hash": "948e9a6da304ea6f209a3c9839605b2e"
+  },
+  "metabase_queries/domains_by_organization_name.sql": {
+    "mtime": 1762849995.0,
+    "ast_hash": "64cd4b2a35d3a856aa6c164cf7b01b99",
+    "semantic_hash": "64cd4b2a35d3a856aa6c164cf7b01b99"
+  },
+  "metabase_queries/list_available_tlds.sql": {
+    "mtime": 1762655271.0,
+    "ast_hash": "623ead25f8731c5ea0b449b64714ceab",
+    "semantic_hash": "623ead25f8731c5ea0b449b64714ceab"
+  },
+  "metabase_queries/mx_organizations_by_base_domain.sql": {
+    "mtime": 1762798240.0,
+    "ast_hash": "a179191004c1c9a9c958e9276b14baa4",
+    "semantic_hash": "a179191004c1c9a9c958e9276b14baa4"
+  },
+  "metabase_queries/mx_organizations_count.sql": {
+    "mtime": 1762798513.0,
+    "ast_hash": "f1135c4aa0c6b4a900fae0a0f46dfcd5",
+    "semantic_hash": "f1135c4aa0c6b4a900fae0a0f46dfcd5"
+  },
+  "metabase_queries/mx_organizations_summary_by_base_domain.sql": {
+    "mtime": 1762798238.0,
+    "ast_hash": "c5c2df378fb3192b87e8eaca28addc1c",
+    "semantic_hash": "c5c2df378fb3192b87e8eaca28addc1c"
+  },
+  "metabase_queries/mx_records_by_domain.sql": {
+    "mtime": 1762785795.0,
+    "ast_hash": "9229d581a19f5f6e2669a8b7b55f2de8",
+    "semantic_hash": "9229d581a19f5f6e2669a8b7b55f2de8"
+  },
+  "metabase_queries/ns_organizations_by_tld.sql": {
+    "mtime": 1762797744.0,
+    "ast_hash": "38670ecbcc672df6255b1ad4da0af397",
+    "semantic_hash": "38670ecbcc672df6255b1ad4da0af397"
+  },
+  "metabase_queries/ns_records_by_domain.sql": {
+    "mtime": 1762787926.0,
+    "ast_hash": "526f1d95e34e265a46b8c95425fd670b",
+    "semantic_hash": "526f1d95e34e265a46b8c95425fd670b"
+  },
+  "metabase_queries/security_txt_adoption_by_domain.sql": {
+    "mtime": 1762853987.0,
+    "ast_hash": "5c9d35ec82c809734dbd7c8625060392",
+    "semantic_hash": "5c9d35ec82c809734dbd7c8625060392"
+  },
+  "metabase_queries/security_txt_adoption_by_tld.sql": {
+    "mtime": 1762862876.0,
+    "ast_hash": "7cd764c3936fbb2bafcab2145b879806",
+    "semantic_hash": "7cd764c3936fbb2bafcab2145b879806"
+  },
+  "metabase_queries/txt_records_by_domain.sql": {
+    "mtime": 1762787714.0,
+    "ast_hash": "77c0dc439ed454a4872d9b146c0d85f9",
+    "semantic_hash": "77c0dc439ed454a4872d9b146c0d85f9"
+  },
+  "migrations/010_add_service_metadata.sql": {
+    "mtime": 1762409476.0,
+    "ast_hash": "091db8b9cd4ce30b3304f33443005c87",
+    "semantic_hash": "091db8b9cd4ce30b3304f33443005c87"
+  },
+  "migrations/011_add_subdomain_resolved_flag.sql": {
+    "mtime": 1762601166.0,
+    "ast_hash": "b69701ec4837f3cbe4fc15c6213eb8cd",
+    "semantic_hash": "b69701ec4837f3cbe4fc15c6213eb8cd"
+  },
+  "migrations/012_fix_go_id_tld.sql": {
+    "mtime": 1762654707.0,
+    "ast_hash": "d6e1d8f1b06c58bfee44eaf8b9eb110e",
+    "semantic_hash": "d6e1d8f1b06c58bfee44eaf8b9eb110e"
+  },
+  "migrations/013_fix_remaining_id_tlds.sql": {
+    "mtime": 1762655131.0,
+    "ast_hash": "9f22f64cefb0a86f7921870beea3c329",
+    "semantic_hash": "9f22f64cefb0a86f7921870beea3c329"
+  },
+  "migrations/014_add_http_body_raw.sql": {
+    "mtime": 1762688494.0,
+    "ast_hash": "7b655e85119c3ad046fcac49a7d80239",
+    "semantic_hash": "7b655e85119c3ad046fcac49a7d80239"
+  },
+  "migrations/015_add_certificate.sql": {
+    "mtime": 1762695308.0,
+    "ast_hash": "6f6dce7c5111be597e1648aad18aec57",
+    "semantic_hash": "6f6dce7c5111be597e1648aad18aec57"
+  },
+  "migrations/016_add_continent.sql": {
+    "mtime": 1762715396.0,
+    "ast_hash": "cc6ed7c29b7cbfe3c2d2af706feec1f7",
+    "semantic_hash": "cc6ed7c29b7cbfe3c2d2af706feec1f7"
+  },
+  "migrations/017_fix_resolved_flag_consistency.sql": {
+    "mtime": 1762758747.0,
+    "ast_hash": "2511bb29adb5ca5c3d3498b1f0ebd564",
+    "semantic_hash": "2511bb29adb5ca5c3d3498b1f0ebd564"
+  },
+  "migrations/018_add_dns_mx_records.sql": {
+    "mtime": 1762782799.0,
+    "ast_hash": "3a993cf6d64340c66b4e535caaf01f62",
+    "semantic_hash": "3a993cf6d64340c66b4e535caaf01f62"
+  },
+  "migrations/018_add_mx_metadata.sql": {
+    "mtime": 1762785698.0,
+    "ast_hash": "9be41d9c4b373f49b91884e9899100bb",
+    "semantic_hash": "9be41d9c4b373f49b91884e9899100bb"
+  },
+  "migrations/019_cleanup_dns_record_columns.sql": {
+    "mtime": 1762787636.0,
+    "ast_hash": "fd85033b5e245bd65149e322cc86450d",
+    "semantic_hash": "fd85033b5e245bd65149e322cc86450d"
+  },
+  "migrations/schema.sql": {
+    "mtime": 1762785795.0,
+    "ast_hash": "c1ac1678ac99e63d7d9a99224dd11c7d",
+    "semantic_hash": "c1ac1678ac99e63d7d9a99224dd11c7d"
+  },
+  "reset-db.sh": {
+    "mtime": 1762395964.0,
+    "ast_hash": "81cecf0f7316ba19298954e89d5e6bc2",
+    "semantic_hash": "81cecf0f7316ba19298954e89d5e6bc2"
+  },
+  "setup-env.sh": {
+    "mtime": 1762714775.0,
+    "ast_hash": "e63ea099c7099375305a5561a03c2038",
+    "semantic_hash": "e63ea099c7099375305a5561a03c2038"
+  },
+  "CLAUDE.md": {
+    "mtime": 1785223368.6821399,
+    "ast_hash": "cb251948da6b9c247bb339190bfefd0a",
+    "semantic_hash": "cb251948da6b9c247bb339190bfefd0a"
+  },
+  "README.md": {
+    "mtime": 1762714778.0,
+    "ast_hash": "243dc51e1567eaa3b082f0ea6fa75b1b",
+    "semantic_hash": "243dc51e1567eaa3b082f0ea6fa75b1b"
+  },
+  "VERIFICATION_SUMMARY.md": {
+    "mtime": 1762405594.0,
+    "ast_hash": "37a2790093ad3a1e7fc294c7d7ff5e91",
+    "semantic_hash": "37a2790093ad3a1e7fc294c7d7ff5e91"
+  },
+  "domains.txt": {
+    "mtime": 1762385511.0,
+    "ast_hash": "0907910464856c8af0cda3e22544f8d4",
+    "semantic_hash": "0907910464856c8af0cda3e22544f8d4"
+  },
+  "test-domains.txt": {
+    "mtime": 1764004576.388,
+    "ast_hash": "12ed3b4365e78c39419b1e52521da5b2",
+    "semantic_hash": "12ed3b4365e78c39419b1e52521da5b2"
+  }
+}
