@@ -592,6 +592,7 @@ func processDomain(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enriche
 	mxEntries := make([]mxEntry, 0)
 	nsEntries := make([]nsEntry, 0)
 	txtValues := make([]string, 0)
+	cnameValue := ""
 
 	populateHostEntries := func(entriesByHost map[string]*mxEntry) []mxEntry {
 		results := make([]mxEntry, 0, len(entriesByHost))
@@ -722,6 +723,25 @@ func processDomain(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enriche
 		}
 	}
 
+	// LookupCNAME follows the chain and returns the final canonical name. Crucially it
+	// does NOT error when the domain has no CNAME record at all - it returns the domain
+	// itself (as an FQDN) so long as the name resolves. Storing that blindly would give
+	// every single resolvable domain a self-referential CNAME, so only record a target
+	// that actually differs from the queried name.
+	//
+	// The IPs behind a CNAME are already captured: LookupNetIP above follows the chain
+	// and returns the final A records, so there is nothing extra to resolve here.
+	cname, cnameErr := dnsResolver.LookupCNAME(ctxWithTimeout, domainName)
+	if cnameErr != nil {
+		slog.Debug("No CNAME record found or failed to lookup CNAME", "domain", domainName, "error", cnameErr)
+	} else {
+		canonical := strings.ToLower(strings.TrimSuffix(cname, "."))
+		if canonical != "" && canonical != strings.ToLower(domainName) {
+			cnameValue = canonical
+			slog.Info("Resolved CNAME record", "domain", domainName, "target", cnameValue)
+		}
+	}
+
 	const maxRetries = 3
 	var lastErr error
 
@@ -733,7 +753,7 @@ func processDomain(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enriche
 			slog.Debug("Retrying domain", "domain", domainName, "attempt", retry+1)
 		}
 
-		ipsFound, err := processDomainWithRetry(ctx, dbPool, enricher, domainName, skipDays, addrs, mxEntries, nsEntries, txtValues)
+		ipsFound, err := processDomainWithRetry(ctx, dbPool, enricher, domainName, skipDays, addrs, mxEntries, nsEntries, txtValues, cnameValue)
 		if err == nil {
 			return ipsFound, nil
 		}
@@ -842,7 +862,7 @@ func saveUnresolvedDomain(ctx context.Context, dbPool *db.Pool, domainName strin
 	return 0, nil
 }
 
-func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enricher, domainName string, skipDays int, addrs []netip.Addr, mxEntries []mxEntry, nsEntries []nsEntry, txtValues []string) (int, error) {
+func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enricher, domainName string, skipDays int, addrs []netip.Addr, mxEntries []mxEntry, nsEntries []nsEntry, txtValues []string, cnameValue string) (int, error) {
 	// Start transaction with READ COMMITTED isolation level (default, but explicit)
 	tx, err := dbPool.Begin(ctx)
 	if err != nil {
@@ -975,47 +995,55 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 		}
 	}
 
-	asnOrgs := make(map[int64]string)
+	type asnInfo struct {
+		organization string
+		domain       string
+	}
+	asnInfos := make(map[int64]asnInfo)
 	for _, addr := range allAddrs {
 		geoData := enrich(addr)
 		if geoData.ASN == 0 {
 			continue
 		}
 		asn := int64(geoData.ASN)
-		// Prefer the first non-empty organization seen for this ASN.
-		if existing, ok := asnOrgs[asn]; !ok || existing == "" {
-			asnOrgs[asn] = geoData.Organization
+		// Prefer the first non-empty value seen for this ASN.
+		existing := asnInfos[asn]
+		if existing.organization == "" {
+			existing.organization = geoData.Organization
 		}
+		if existing.domain == "" {
+			existing.domain = geoData.ASDomain
+		}
+		asnInfos[asn] = existing
 	}
 
-	if len(asnOrgs) > 0 {
-		sortedASNs := make([]int64, 0, len(asnOrgs))
-		for asn := range asnOrgs {
+	if len(asnInfos) > 0 {
+		sortedASNs := make([]int64, 0, len(asnInfos))
+		for asn := range asnInfos {
 			sortedASNs = append(sortedASNs, asn)
 		}
 		sort.Slice(sortedASNs, func(i, j int) bool { return sortedASNs[i] < sortedASNs[j] })
 
 		orgs := make([]*string, 0, len(sortedASNs))
+		domains := make([]*string, 0, len(sortedASNs))
 		for _, asn := range sortedASNs {
-			org := asnOrgs[asn]
-			if org == "" {
-				orgs = append(orgs, nil)
-				continue
-			}
-			orgs = append(orgs, &org)
+			info := asnInfos[asn]
+			orgs = append(orgs, nullableString(info.organization))
+			domains = append(domains, nullableString(info.domain))
 		}
 
 		// ORDER BY asn fixes the order rows are locked in, so concurrent transactions
 		// touching an overlapping ASN set always contend in the same direction.
 		if _, err = tx.Exec(ctx,
-			`INSERT INTO asns (asn, organization, last_seen)
-			 SELECT u.asn, u.organization, NOW()
-			 FROM unnest($1::bigint[], $2::text[]) AS u(asn, organization)
+			`INSERT INTO asns (asn, organization, as_domain, last_seen)
+			 SELECT u.asn, u.organization, u.as_domain, NOW()
+			 FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(asn, organization, as_domain)
 			 ORDER BY u.asn
 			 ON CONFLICT (asn) DO UPDATE SET
 				organization = COALESCE(EXCLUDED.organization, asns.organization),
+				as_domain = COALESCE(EXCLUDED.as_domain, asns.as_domain),
 				last_seen = NOW()`,
-			sortedASNs, orgs,
+			sortedASNs, orgs, domains,
 		); err != nil {
 			return 0, fmt.Errorf("failed to upsert asns: %w", err)
 		}
@@ -1134,6 +1162,18 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 			recordTypeCounts["NS"]++
 			slog.Info("Stored NS record without IP", "domain", domainName, "host", entry.Host)
 		}
+	}
+
+	// Store the CNAME target (no IP address of its own - the chain's final A records are
+	// already stored above under the A record type).
+	if cnameValue != "" {
+		record := dnsRecord{
+			recordType: "CNAME",
+			target:     cnameValue,
+		}
+		dnsRecords = append(dnsRecords, record)
+		recordTypeCounts["CNAME"]++
+		slog.Info("Stored CNAME record", "domain", domainName, "target", cnameValue)
 	}
 
 	// Store TXT records (no IP address)
@@ -1270,6 +1310,15 @@ func nullString(s string) interface{} {
 		return nil
 	}
 	return s
+}
+
+// nullableString is the typed counterpart of nullString, for array parameters where
+// pgx needs a concrete []*string rather than a slice of interface{}.
+func nullableString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 func nullInt64(n int64) interface{} {

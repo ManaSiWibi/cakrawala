@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 
 	"log/slog"
 
@@ -18,6 +20,27 @@ type GeoData struct {
 	ContinentCode string
 	ASN           uint32
 	Organization  string
+	ASDomain      string
+}
+
+// ipinfoRecord mirrors the fields of an IPinfo MMDB record.
+//
+// Decoding into a typed struct rather than a map[string]interface{} lets maxminddb
+// skip the fields we do not use and avoids allocating a map plus a boxed value per
+// field on every lookup - this runs once per IP across hundreds of thousands of them.
+//
+// The IPinfo Lite bundle carries no city/region data, so City is empty in practice;
+// the tags are kept so a fuller IPinfo location bundle populates them without a code
+// change. Absent fields simply stay at their zero value.
+type ipinfoRecord struct {
+	CountryCode   string `maxminddb:"country_code"`
+	Country       string `maxminddb:"country"`
+	ContinentCode string `maxminddb:"continent_code"`
+	City          string `maxminddb:"city"`
+	Region        string `maxminddb:"region"`
+	ASN           string `maxminddb:"asn"`
+	ASName        string `maxminddb:"as_name"`
+	ASDomain      string `maxminddb:"as_domain"`
 }
 
 // Enricher handles GeoIP enrichment
@@ -114,62 +137,36 @@ func NewEnricher() (*Enricher, error) {
 	}, nil
 }
 
+// parseASN turns an IPinfo ASN string into a number. IPinfo writes it as "AS15169";
+// the bare-number form is accepted too in case a bundle omits the prefix.
+func parseASN(asn string) uint32 {
+	if asn == "" {
+		return 0
+	}
+	digits := strings.TrimPrefix(asn, "AS")
+	parsed, err := strconv.ParseUint(digits, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(parsed)
+}
+
 // Enrich enriches an IP address with GeoIP data
 func (e *Enricher) Enrich(ip net.IP) (*GeoData, error) {
 	data := &GeoData{}
 
 	if e.useIPInfo && e.ipinfoDB != nil {
-		// IPInfo database format - read raw data
-		// IPInfo lite database structure:
-		// - country_code (string): "US"
-		// - country (string): "United States"
-		// - asn (string): "AS15169"
-		// - as_name (string): "Google LLC"
-		// - as_domain (string): "google.com"
-		// - continent (string): "North America"
-		// - continent_code (string): "NA"
-		// Note: IPInfo lite database does not include city data
-		var record map[string]interface{}
-		err := e.ipinfoDB.Lookup(ip, &record)
-		if err != nil {
+		var record ipinfoRecord
+		if err := e.ipinfoDB.Lookup(ip, &record); err != nil {
 			return data, nil // Return empty data on error, don't fail
 		}
 
-		// Extract country code (primary field)
-		if countryCode, ok := record["country_code"].(string); ok && countryCode != "" {
-			data.CountryCode = countryCode
-		}
-
-		// Extract continent code
-		if continentCode, ok := record["continent_code"].(string); ok && continentCode != "" {
-			data.ContinentCode = continentCode
-		}
-
-		// IPInfo lite database doesn't have city data
-		// City field will remain empty for IPInfo databases
-
-		// Extract ASN (format: "AS15169")
-		if asnStr, ok := record["asn"].(string); ok && asnStr != "" {
-			// ASN is in format "AS12345"
-			var asnNum uint32
-			if len(asnStr) >= 2 && asnStr[0:2] == "AS" {
-				_, err := fmt.Sscanf(asnStr[2:], "%d", &asnNum)
-				if err == nil {
-					data.ASN = asnNum
-				}
-			} else {
-				// Fallback: try parsing as number
-				_, err := fmt.Sscanf(asnStr, "%d", &asnNum)
-				if err == nil {
-					data.ASN = asnNum
-				}
-			}
-		}
-
-		// Extract organization (as_name field in IPInfo)
-		if org, ok := record["as_name"].(string); ok && org != "" {
-			data.Organization = org
-		}
+		data.CountryCode = record.CountryCode
+		data.ContinentCode = record.ContinentCode
+		data.City = record.City
+		data.Organization = record.ASName
+		data.ASDomain = record.ASDomain
+		data.ASN = parseASN(record.ASN)
 
 		return data, nil
 	}
