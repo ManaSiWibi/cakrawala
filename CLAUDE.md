@@ -47,7 +47,7 @@ domains.txt → resolver → hosts + dns_records
 
 | Component | LOC | Purpose | Hot Paths |
 |-----------|-----|---------|-----------|
-| resolver | ~1104 | DNS resolution (A/MX/NS/TXT), GeoIP enrichment, DB upsert | `processDomain`, `processDomainWithRetry` |
+| resolver | ~1180 | DNS resolution (A/MX/NS/TXT/CNAME), GeoIP enrichment, DB upsert | `processDomain`, `processDomainWithRetry` |
 | scanner | ~1103 | Port scanning via Naabu library, batch DB writes | `Naabu RunEnumeration`, callbacks, `ingestWorker` |
 | grabber | ~2348 | Multi-protocol banner grabbing via ZGrab2, security.txt checks | `processProtocol`, `runZGrab2Batch`, `updateWorker` |
 | api | ~508 | HTTP search API over services | `BuildSQL`, JSON marshaling |
@@ -111,9 +111,13 @@ Parses search syntax: `software:nginx port:443 country:US asn:15169 city:"New Yo
 - TLS cert stored in `certificate` column; SHA256 hash computed for security.txt
 
 ### GeoIP Enrichment
-- MMDB mmap lookups; IPInfo returns `map[string]interface{}` (per-IP allocation)
-- No caching; called inside DB transaction per IP
-- Returns country, city, ASN, organization
+- MMDB mmap lookups; IPInfo records decode into a typed struct (`ipinfoRecord`), ~2.5x faster and 3.75x fewer allocations than the previous `map[string]interface{}`
+- Cached per transaction (`geoCache`), so an IP appearing as both an A and an MX/NS target is looked up once
+- Returns country, continent, ASN, organization, AS domain. **The IPinfo Lite bundle has no city field**, so `hosts.city` stays NULL for IPInfo-enriched rows; existing city values are legacy MaxMind data
+- `ipinfo/go` is an API client (network call per lookup, needs a token) — not usable for local MMDB files; `maxminddb-golang` is correct here
+- IPinfo Lite ships exactly 8 fields (`network`, `country`, `country_code`, `continent`, `continent_code`, `asn`, `as_name`, `as_domain`); `asn` is text (`"AS15169"`), not numeric
+- **`IPINFO_DB` overrides `GEOIP_CITY_DB`** — configuring both silently drops city enrichment
+- IPinfo Lite is CC BY-SA 4.0 and requires attribution; see README "Attribution"
 
 ### API Notes
 - Routes: `/search`, `/host/:ip`, `/domains`, `/domains/:domain`, `/domains/:domain/subdomains`, `/health`

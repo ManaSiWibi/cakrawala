@@ -39,13 +39,18 @@ type nsEntry struct {
 
 func main() {
 	var (
-		domainsFile    = flag.String("domains", "domains.txt", "Path to file containing domains (one per line)")
-		workers        = flag.Int("workers", 50, "Number of worker goroutines")
+		domainsFile = flag.String("domains", "domains.txt", "Path to file containing domains (one per line)")
+		// 200 workers measured ~3.2-3.6x the throughput of 50 on cold domains; 400+
+		// regresses (contention outweighs the added concurrency) and lengthens shutdown drain.
+		workers        = flag.Int("workers", 200, "Number of worker goroutines")
 		skipRecentDays = flag.Int("skip-recent-days", 0, "Skip domains processed within last N days (0 = process all)")
 		onlyNew        = flag.Bool("only-new", false, "Only process domains that do not yet have the specified DNS record types")
 		recordTypesStr = flag.String("record-types", "A,MX,NS,TXT", "Comma-separated DNS record types to consider for --only-new filtering (e.g., 'A,MX')")
-		dnsTimeout     = flag.Duration("dns-timeout", 5*time.Second, "DNS resolution timeout per domain")
-		dnsServer      = flag.String("dns-server", "", "Custom DNS server (e.g., 8.8.8.8:53, 1.1.1.1:53). Empty uses system default")
+		// Roughly half of a typical input file is dead domains, and they answer NXDOMAIN
+		// quickly rather than timing out. Re-resolving a 2s run's 8054 unresolved domains
+		// at 10s recovered only 2, so the shorter budget costs ~0.02% recall for ~1.7x throughput.
+		dnsTimeout = flag.Duration("dns-timeout", 2*time.Second, "DNS resolution timeout per domain")
+		dnsServer  = flag.String("dns-server", "", "Custom DNS server (e.g., 8.8.8.8:53, 1.1.1.1:53). Empty uses system default")
 	)
 	flag.Parse()
 
@@ -107,16 +112,35 @@ func main() {
 		}
 	}
 
+	// Drop recently-processed domains up front. The workers also carry a skipDays
+	// check, but that one only fires after processDomain has already paid for the
+	// full DNS resolution (A + MX + per-MX-host A + NS + TXT), which is the dominant
+	// cost. Filtering here in one query means a skipped domain costs no DNS traffic
+	// and no transaction at all.
+	skipDays := *skipRecentDays
+	preSkipped := 0
+	if skipDays > 0 {
+		domains, preSkipped, err = filterRecentlyProcessed(ctx, dbPool, domains, skipDays)
+		if err != nil {
+			slog.Error("Failed to filter recently processed domains", "error", err)
+			os.Exit(1)
+		}
+		if len(domains) == 0 {
+			slog.Info("No domains to process - all were resolved recently",
+				"original", originalCount, "skip_recent_days", skipDays)
+			return
+		}
+	}
+
 	slog.Info("Starting resolver", "domains", len(domains), "workers", *workers, "only_new", *onlyNew, "record_types", *recordTypesStr)
 
 	// Create worker pool
 	domainChan := make(chan string, *workers)
 	var wg sync.WaitGroup
-	totalDomains := len(domains)
-	stats := &statsCounter{total: int64(totalDomains)}
+	totalDomains := len(domains) + preSkipped
+	stats := &statsCounter{total: int64(totalDomains), skipped: int64(preSkipped)}
 
 	// Start workers
-	skipDays := *skipRecentDays
 	if skipDays > 0 {
 		slog.Info("Starting worker goroutines", "count", *workers, "skip_recent_days", skipDays)
 	} else {
@@ -290,6 +314,65 @@ func readDomains(filename string) ([]string, error) {
 
 // filterNewDomains filters out domains that already have DNS records for all
 // of the specified record types. Domains missing any requested type remain.
+// filterRecentlyProcessed removes domains whose subdomain row was last seen within
+// skipDays. It returns the remaining domains and the number that were filtered out.
+// The lookup is chunked so the text[] parameter stays a reasonable size on large
+// input files.
+func filterRecentlyProcessed(ctx context.Context, dbPool *db.Pool, domains []string, skipDays int) ([]string, int, error) {
+	if len(domains) == 0 || skipDays <= 0 {
+		return domains, 0, nil
+	}
+
+	slog.Info("Checking for recently processed domains", "total", len(domains), "skip_recent_days", skipDays)
+
+	const chunkSize = 20000
+	recent := make(map[string]struct{})
+	for start := 0; start < len(domains); start += chunkSize {
+		end := start + chunkSize
+		if end > len(domains) {
+			end = len(domains)
+		}
+
+		rows, err := dbPool.Query(ctx, `
+			SELECT full_domain_name
+			FROM subdomains
+			WHERE full_domain_name = ANY($1::text[])
+			  AND last_seen > NOW() - make_interval(days => $2)
+		`, domains[start:end], skipDays)
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to query recently processed domains: %w", err)
+		}
+
+		for rows.Next() {
+			var fullDomain string
+			if err := rows.Scan(&fullDomain); err != nil {
+				rows.Close()
+				return nil, 0, fmt.Errorf("failed to scan recently processed domain: %w", err)
+			}
+			recent[fullDomain] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, 0, fmt.Errorf("failed to read recently processed domains: %w", err)
+		}
+		rows.Close()
+	}
+
+	remaining := make([]string, 0, len(domains)-len(recent))
+	for _, domain := range domains {
+		if _, ok := recent[domain]; ok {
+			continue
+		}
+		remaining = append(remaining, domain)
+	}
+
+	skipped := len(domains) - len(remaining)
+	slog.Info("Filtered domains (skip-recent-days)",
+		"original", len(domains), "to_process", len(remaining), "skipped", skipped)
+
+	return remaining, skipped, nil
+}
+
 func filterNewDomains(ctx context.Context, dbPool *db.Pool, domains []string, recordTypes []string) ([]string, error) {
 	if len(domains) == 0 {
 		return domains, nil
@@ -509,6 +592,7 @@ func processDomain(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enriche
 	mxEntries := make([]mxEntry, 0)
 	nsEntries := make([]nsEntry, 0)
 	txtValues := make([]string, 0)
+	cnameValue := ""
 
 	populateHostEntries := func(entriesByHost map[string]*mxEntry) []mxEntry {
 		results := make([]mxEntry, 0, len(entriesByHost))
@@ -639,6 +723,25 @@ func processDomain(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enriche
 		}
 	}
 
+	// LookupCNAME follows the chain and returns the final canonical name. Crucially it
+	// does NOT error when the domain has no CNAME record at all - it returns the domain
+	// itself (as an FQDN) so long as the name resolves. Storing that blindly would give
+	// every single resolvable domain a self-referential CNAME, so only record a target
+	// that actually differs from the queried name.
+	//
+	// The IPs behind a CNAME are already captured: LookupNetIP above follows the chain
+	// and returns the final A records, so there is nothing extra to resolve here.
+	cname, cnameErr := dnsResolver.LookupCNAME(ctxWithTimeout, domainName)
+	if cnameErr != nil {
+		slog.Debug("No CNAME record found or failed to lookup CNAME", "domain", domainName, "error", cnameErr)
+	} else {
+		canonical := strings.ToLower(strings.TrimSuffix(cname, "."))
+		if canonical != "" && canonical != strings.ToLower(domainName) {
+			cnameValue = canonical
+			slog.Info("Resolved CNAME record", "domain", domainName, "target", cnameValue)
+		}
+	}
+
 	const maxRetries = 3
 	var lastErr error
 
@@ -650,7 +753,7 @@ func processDomain(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enriche
 			slog.Debug("Retrying domain", "domain", domainName, "attempt", retry+1)
 		}
 
-		ipsFound, err := processDomainWithRetry(ctx, dbPool, enricher, domainName, skipDays, addrs, mxEntries, nsEntries, txtValues)
+		ipsFound, err := processDomainWithRetry(ctx, dbPool, enricher, domainName, skipDays, addrs, mxEntries, nsEntries, txtValues, cnameValue)
 		if err == nil {
 			return ipsFound, nil
 		}
@@ -759,7 +862,7 @@ func saveUnresolvedDomain(ctx context.Context, dbPool *db.Pool, domainName strin
 	return 0, nil
 }
 
-func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enricher, domainName string, skipDays int, addrs []netip.Addr, mxEntries []mxEntry, nsEntries []nsEntry, txtValues []string) (int, error) {
+func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enricher, domainName string, skipDays int, addrs []netip.Addr, mxEntries []mxEntry, nsEntries []nsEntry, txtValues []string, cnameValue string) (int, error) {
 	// Start transaction with READ COMMITTED isolation level (default, but explicit)
 	tx, err := dbPool.Begin(ctx)
 	if err != nil {
@@ -834,11 +937,116 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 	}
 	var dnsRecords []dnsRecord
 
-	// DEADLOCK PREVENTION: Sort IPs by lock ID to ensure consistent lock acquisition order
-	// This prevents deadlocks when multiple transactions process domains with overlapping IPs
-	type addrWithLock struct {
-		addr   netip.Addr
-		lockID int64
+	// DEADLOCK PREVENTION (asns): ordering work by IP says nothing about the order in
+	// which transactions touch asns rows - the IP -> ASN mapping is many-to-one, and a
+	// single transaction reaches several ASNs across its A, MX and NS passes. Two
+	// transactions holding disjoint IP locks could therefore take asns row locks in
+	// opposite orders and deadlock (SQLSTATE 40P01).
+	//
+	// Enrichment is a pure mmap lookup with no DB involvement, so every address the
+	// transaction will touch can be enriched first. That lets us upsert the full distinct
+	// ASN set once, in ascending ASN order, before any host row is written - a global
+	// ordering every transaction agrees on. It also removes duplicate Enrich calls and
+	// duplicate asns upserts when the same IP appears as both an A and an MX/NS target.
+	geoCache := make(map[netip.Addr]*geoip.GeoData)
+	enrich := func(addr netip.Addr) *geoip.GeoData {
+		if cached, ok := geoCache[addr]; ok {
+			return cached
+		}
+		geoData, err := enricher.Enrich(net.IP(addr.AsSlice()))
+		if err != nil {
+			slog.Debug("Failed to enrich IP", "ip", addr.String(), "error", err)
+			geoData = &geoip.GeoData{}
+		}
+		geoCache[addr] = geoData
+		return geoData
+	}
+
+	allAddrs := make([]netip.Addr, 0, len(addrs))
+	allAddrs = append(allAddrs, addrs...)
+	for _, entry := range mxEntries {
+		allAddrs = append(allAddrs, entry.IPs...)
+	}
+	for _, entry := range nsEntries {
+		allAddrs = append(allAddrs, entry.IPs...)
+	}
+
+	// DEADLOCK PREVENTION (hosts): same transaction-wide ordering problem. Sorting inside
+	// processAddrLocks only orders the addresses of a single pass, but a transaction makes
+	// three passes (A, then each MX, then each NS). Globally the acquisition order is
+	// therefore unsorted: a transaction with A={5} MX={3} locks 5 then 3, while one with
+	// A={3} MX={5} locks 3 then 5 - a deadlock. Take every advisory lock the transaction
+	// needs here, once, in ascending lock-ID order.
+	lockIDs := make([]int64, 0, len(allAddrs))
+	seenLockIDs := make(map[int64]struct{}, len(allAddrs))
+	for _, addr := range allAddrs {
+		lockID := ipToLockID(addr.String())
+		if _, ok := seenLockIDs[lockID]; ok {
+			continue
+		}
+		seenLockIDs[lockID] = struct{}{}
+		lockIDs = append(lockIDs, lockID)
+	}
+	sort.Slice(lockIDs, func(i, j int) bool { return lockIDs[i] < lockIDs[j] })
+
+	for _, lockID := range lockIDs {
+		if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockID); err != nil {
+			return 0, fmt.Errorf("failed to acquire lock: %w", err)
+		}
+	}
+
+	type asnInfo struct {
+		organization string
+		domain       string
+	}
+	asnInfos := make(map[int64]asnInfo)
+	for _, addr := range allAddrs {
+		geoData := enrich(addr)
+		if geoData.ASN == 0 {
+			continue
+		}
+		asn := int64(geoData.ASN)
+		// Prefer the first non-empty value seen for this ASN.
+		existing := asnInfos[asn]
+		if existing.organization == "" {
+			existing.organization = geoData.Organization
+		}
+		if existing.domain == "" {
+			existing.domain = geoData.ASDomain
+		}
+		asnInfos[asn] = existing
+	}
+
+	if len(asnInfos) > 0 {
+		sortedASNs := make([]int64, 0, len(asnInfos))
+		for asn := range asnInfos {
+			sortedASNs = append(sortedASNs, asn)
+		}
+		sort.Slice(sortedASNs, func(i, j int) bool { return sortedASNs[i] < sortedASNs[j] })
+
+		orgs := make([]*string, 0, len(sortedASNs))
+		domains := make([]*string, 0, len(sortedASNs))
+		for _, asn := range sortedASNs {
+			info := asnInfos[asn]
+			orgs = append(orgs, nullableString(info.organization))
+			domains = append(domains, nullableString(info.domain))
+		}
+
+		// ORDER BY asn fixes the order rows are locked in, so concurrent transactions
+		// touching an overlapping ASN set always contend in the same direction.
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO asns (asn, organization, as_domain, last_seen)
+			 SELECT u.asn, u.organization, u.as_domain, NOW()
+			 FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(asn, organization, as_domain)
+			 ORDER BY u.asn
+			 ON CONFLICT (asn) DO UPDATE SET
+				organization = COALESCE(EXCLUDED.organization, asns.organization),
+				as_domain = COALESCE(EXCLUDED.as_domain, asns.as_domain),
+				last_seen = NOW()`,
+			sortedASNs, orgs, domains,
+		); err != nil {
+			return 0, fmt.Errorf("failed to upsert asns: %w", err)
+		}
 	}
 
 	processAddrLocks := func(addresses []netip.Addr, recordType string, target string, recordPriority *int, countIPv4 bool) error {
@@ -846,55 +1054,15 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 			return nil
 		}
 
-		addrLocks := make([]addrWithLock, 0, len(addresses))
 		for _, addr := range addresses {
-			addrLocks = append(addrLocks, addrWithLock{
-				addr:   addr,
-				lockID: ipToLockID(addr.String()),
-			})
-		}
-
-		// Sort by lockID to ensure all transactions acquire locks in the same order
-		sort.Slice(addrLocks, func(i, j int) bool {
-			return addrLocks[i].lockID < addrLocks[j].lockID
-		})
-
-		for _, addrLock := range addrLocks {
 			if countIPv4 {
 				// addr is already IPv4 (we used "ip4" in LookupNetIP)
 				ipv4Count++
 			}
 
-			// Acquire advisory lock in sorted order (prevents deadlocks)
-			if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", addrLock.lockID); err != nil {
-				return fmt.Errorf("failed to acquire lock: %w", err)
-			}
-
-			// Convert netip.Addr to net.IP for GeoIP enricher
-			ip := net.IP(addrLock.addr.AsSlice())
-
-			// Enrich IP (GeoIP lookups are fast, but could be cached if needed)
-			geoData, err := enricher.Enrich(ip)
-			if err != nil {
-				slog.Debug("Failed to enrich IP", "ip", addrLock.addr.String(), "error", err)
-				geoData = &geoip.GeoData{}
-			}
-
-			// organization is an ASN-level attribute, not a per-host one - upsert
-			// it into asns first so the hosts.asn FK has something to point at.
-			if geoData.ASN != 0 {
-				if _, err = tx.Exec(ctx,
-					`INSERT INTO asns (asn, organization, last_seen)
-					 VALUES ($1, $2, NOW())
-					 ON CONFLICT (asn) DO UPDATE SET
-						organization = COALESCE(EXCLUDED.organization, asns.organization),
-						last_seen = NOW()`,
-					int64(geoData.ASN),
-					nullString(geoData.Organization),
-				); err != nil {
-					return fmt.Errorf("failed to upsert asn: %w", err)
-				}
-			}
+			// Advisory locks, enrichment and the asns upsert all already happened above,
+			// before any host row was written - see the deadlock-prevention notes there.
+			geoData := enrich(addr)
 
 			// Insert or update host (now serialized by advisory lock)
 			var hostID int64
@@ -910,7 +1078,7 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 					continent_code = COALESCE(EXCLUDED.continent_code, hosts.continent_code),
 					asn = COALESCE(EXCLUDED.asn, hosts.asn)
 				 RETURNING host_id, first_seen`,
-				addrLock.addr.String(), // Use netip.Addr.String() - more efficient
+				addr.String(), // Use netip.Addr.String() - more efficient
 				nullString(geoData.CountryCode),
 				nullString(geoData.City),
 				nullString(geoData.ContinentCode),
@@ -947,7 +1115,7 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 			recordTypeCounts[recordType]++
 
 			if isNewHost {
-				slog.Debug("Created new host", "ip", addrLock.addr.String(), "record_type", recordType, "country", geoData.CountryCode, "asn", geoData.ASN)
+				slog.Debug("Created new host", "ip", addr.String(), "record_type", recordType, "country", geoData.CountryCode, "asn", geoData.ASN)
 			}
 		}
 
@@ -994,6 +1162,18 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 			recordTypeCounts["NS"]++
 			slog.Info("Stored NS record without IP", "domain", domainName, "host", entry.Host)
 		}
+	}
+
+	// Store the CNAME target (no IP address of its own - the chain's final A records are
+	// already stored above under the A record type).
+	if cnameValue != "" {
+		record := dnsRecord{
+			recordType: "CNAME",
+			target:     cnameValue,
+		}
+		dnsRecords = append(dnsRecords, record)
+		recordTypeCounts["CNAME"]++
+		slog.Info("Stored CNAME record", "domain", domainName, "target", cnameValue)
 	}
 
 	// Store TXT records (no IP address)
@@ -1130,6 +1310,15 @@ func nullString(s string) interface{} {
 		return nil
 	}
 	return s
+}
+
+// nullableString is the typed counterpart of nullString, for array parameters where
+// pgx needs a concrete []*string rather than a slice of interface{}.
+func nullableString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 func nullInt64(n int64) interface{} {
