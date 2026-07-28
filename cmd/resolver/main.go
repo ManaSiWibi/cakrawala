@@ -1,0 +1,1104 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/md5"
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"log/slog"
+
+	"github.com/cakrawala/internal/db"
+	"github.com/cakrawala/internal/domain"
+	"github.com/cakrawala/internal/geoip"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+type mxEntry struct {
+	Host     string
+	Priority int
+	IPs      []netip.Addr
+}
+
+type nsEntry struct {
+	Host string
+	IPs  []netip.Addr
+}
+
+func main() {
+	var (
+		domainsFile    = flag.String("domains", "domains.txt", "Path to file containing domains (one per line)")
+		workers        = flag.Int("workers", 50, "Number of worker goroutines")
+		skipRecentDays = flag.Int("skip-recent-days", 0, "Skip domains processed within last N days (0 = process all)")
+		onlyNew        = flag.Bool("only-new", false, "Only process domains that do not yet have the specified DNS record types")
+		recordTypesStr = flag.String("record-types", "A,MX,NS,TXT", "Comma-separated DNS record types to consider for --only-new filtering (e.g., 'A,MX')")
+		dnsTimeout     = flag.Duration("dns-timeout", 5*time.Second, "DNS resolution timeout per domain")
+		dnsServer      = flag.String("dns-server", "", "Custom DNS server (e.g., 8.8.8.8:53, 1.1.1.1:53). Empty uses system default")
+	)
+	flag.Parse()
+
+	// Setup logging
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	ctx := context.Background()
+
+	// Initialize database
+	dbPool, err := db.NewPool(ctx)
+	if err != nil {
+		slog.Error("Failed to create database pool", "error", err)
+		os.Exit(1)
+	}
+	defer dbPool.Close()
+
+	// Test database connection before proceeding
+	slog.Info("Testing database connection...")
+	if err := dbPool.HealthCheck(ctx); err != nil {
+		slog.Error("Cannot connect to database", "error", err)
+		slog.Error("Please check your DATABASE_URL and ensure PostgreSQL is running")
+		os.Exit(1)
+	}
+	slog.Info("✓ Database connection successful")
+
+	// Initialize GeoIP enricher
+	enricher, err := geoip.NewEnricher()
+	if err != nil {
+		slog.Error("Failed to create GeoIP enricher", "error", err)
+		os.Exit(1)
+	}
+	defer enricher.Close()
+
+	// Read domains from file
+	domains, err := readDomains(*domainsFile)
+	if err != nil {
+		slog.Error("Failed to read domains file", "error", err, "file", *domainsFile)
+		os.Exit(1)
+	}
+
+	// Filter to only new domains if requested
+	originalCount := len(domains)
+	if *onlyNew {
+		recordTypes := parseRecordTypes(*recordTypesStr)
+		if len(recordTypes) == 0 {
+			recordTypes = []string{"A", "MX", "NS", "TXT"}
+		}
+		domains, err = filterNewDomains(ctx, dbPool, domains, recordTypes)
+		if err != nil {
+			slog.Error("Failed to filter new domains", "error", err)
+			os.Exit(1)
+		}
+		if len(domains) == 0 {
+			slog.Info("No new domains to process", "original", originalCount)
+			return
+		}
+	}
+
+	slog.Info("Starting resolver", "domains", len(domains), "workers", *workers, "only_new", *onlyNew, "record_types", *recordTypesStr)
+
+	// Create worker pool
+	domainChan := make(chan string, *workers)
+	var wg sync.WaitGroup
+	totalDomains := len(domains)
+	stats := &statsCounter{total: int64(totalDomains)}
+
+	// Start workers
+	skipDays := *skipRecentDays
+	if skipDays > 0 {
+		slog.Info("Starting worker goroutines", "count", *workers, "skip_recent_days", skipDays)
+	} else {
+		slog.Info("Starting worker goroutines", "count", *workers)
+	}
+	// Create DNS resolver
+	dnsResolver := createDNSResolver(*dnsServer)
+
+	for i := 0; i < *workers; i++ {
+		wg.Add(1)
+		go worker(ctx, dbPool, enricher, domainChan, &wg, stats, skipDays, dnsResolver, *dnsTimeout)
+	}
+
+	// Setup signal handling for graceful shutdown
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
+	// Use a context to coordinate shutdown of the send goroutine
+	sendCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Track if we've been interrupted
+	var interrupted bool
+	var interruptMutex sync.Mutex
+
+	// Send domains to workers in a goroutine so we can handle interrupts
+	start := time.Now()
+	sendDone := make(chan bool, 1)
+	go func() {
+		defer func() {
+			// Only the send goroutine closes the channel
+			close(domainChan)
+			sendDone <- true
+		}()
+
+		slog.Info("Sending domains to workers")
+	sendLoop:
+		for i, domain := range domains {
+			// Check if interrupted before sending
+			select {
+			case <-sendCtx.Done():
+				interruptMutex.Lock()
+				interrupted = true
+				interruptMutex.Unlock()
+				slog.Info("Interrupted while queuing domains")
+				break sendLoop
+			default:
+			}
+
+			// Block until domain can be sent (don't skip domains)
+			select {
+			case domainChan <- domain:
+				if (i+1)%10000 == 0 {
+					percentage := float64(i+1) / float64(totalDomains) * 100
+					slog.Info("Queued domains", "count", i+1, "total", totalDomains, "percentage", fmt.Sprintf("%.2f%%", percentage))
+				}
+			case <-sendCtx.Done():
+				interruptMutex.Lock()
+				interrupted = true
+				interruptMutex.Unlock()
+				slog.Info("Interrupted while queuing domains")
+				break sendLoop
+			}
+		}
+		if !interrupted {
+			slog.Info("All domains queued, waiting for workers to complete")
+		}
+	}()
+
+	// Wait for either domain sending to complete or interrupt signal
+	select {
+	case <-sendDone:
+		// All domains queued, wait for workers to complete
+		wg.Wait()
+	case sig := <-sigChan:
+		interruptMutex.Lock()
+		interrupted = true
+		interruptMutex.Unlock()
+
+		slog.Info("Received interrupt signal, shutting down gracefully...", "signal", sig)
+		// Cancel context to signal send goroutine to stop
+		cancel()
+		// Wait for send goroutine to close channel
+		<-sendDone
+		slog.Info("Waiting for workers to finish current domain processing...")
+		wg.Wait()
+		slog.Info("Graceful shutdown complete - all processed domains saved")
+
+		// Show final stats
+		duration := time.Since(start)
+		success, errors, skipped, unresolved, ips := stats.getStats()
+		totalProcessed := success + errors + skipped + unresolved
+		var successRate float64
+		var domainsPerSec float64
+		var completionPercentage float64
+		if success+errors > 0 {
+			successRate = float64(success) / float64(success+errors) * 100
+		}
+		if duration.Seconds() > 0 {
+			domainsPerSec = float64(totalProcessed) / duration.Seconds()
+		}
+		if totalDomains > 0 {
+			completionPercentage = float64(totalProcessed) / float64(totalDomains) * 100
+		}
+		slog.Info("Resolver interrupted - final stats",
+			"duration", duration,
+			"domains_total", totalDomains,
+			"domains_processed", totalProcessed,
+			"completion", fmt.Sprintf("%.2f%%", completionPercentage),
+			"domains_skipped", skipped,
+			"domains_success", success,
+			"domains_unresolved", unresolved,
+			"domains_errors", errors,
+			"ips_found", ips,
+			"domains_per_sec", fmt.Sprintf("%.2f", domainsPerSec),
+			"success_rate", fmt.Sprintf("%.1f%%", successRate))
+		return
+	}
+
+	duration := time.Since(start)
+	success, errors, skipped, unresolved, ips := stats.getStats()
+	totalProcessed := success + errors + skipped + unresolved
+	var successRate float64
+	var domainsPerSec float64
+	var completionPercentage float64
+	if success+errors > 0 {
+		successRate = float64(success) / float64(success+errors) * 100
+	}
+	if duration.Seconds() > 0 {
+		domainsPerSec = float64(totalProcessed) / duration.Seconds()
+	}
+	if totalDomains > 0 {
+		completionPercentage = float64(totalProcessed) / float64(totalDomains) * 100
+	}
+	slog.Info("Resolver completed",
+		"duration", duration,
+		"domains_total", totalDomains,
+		"domains_processed", totalProcessed,
+		"completion", fmt.Sprintf("%.2f%%", completionPercentage),
+		"domains_skipped", skipped,
+		"domains_success", success,
+		"domains_unresolved", unresolved,
+		"domains_errors", errors,
+		"ips_found", ips,
+		"domains_per_sec", fmt.Sprintf("%.2f", domainsPerSec),
+		"success_rate", fmt.Sprintf("%.1f%%", successRate))
+}
+
+func readDomains(filename string) ([]string, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var domains []string
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		domain := scanner.Text()
+		if domain != "" {
+			domains = append(domains, domain)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
+	return domains, nil
+}
+
+// filterNewDomains filters out domains that already have DNS records for all
+// of the specified record types. Domains missing any requested type remain.
+func filterNewDomains(ctx context.Context, dbPool *db.Pool, domains []string, recordTypes []string) ([]string, error) {
+	if len(domains) == 0 {
+		return domains, nil
+	}
+
+	slog.Info("Checking for existing DNS records in database", "total", len(domains), "record_types", recordTypes)
+
+	// Find domains that already have dns_records of the requested types
+	rows, err := dbPool.Query(ctx, `
+		SELECT s.full_domain_name, ARRAY_AGG(DISTINCT dr.record_type) AS record_types
+		FROM subdomains s
+		JOIN dns_records dr ON dr.subdomain_id = s.subdomain_id
+		WHERE s.full_domain_name = ANY($1::text[])
+		  AND dr.record_type = ANY($2::text[])
+		GROUP BY s.full_domain_name
+	`, domains, recordTypes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query existing DNS records: %w", err)
+	}
+	defer rows.Close()
+
+	// Build a map of domain -> existing record types
+	existing := make(map[string]map[string]struct{})
+	count := 0
+	for rows.Next() {
+		var fullDomain string
+		var types []string
+		if err := rows.Scan(&fullDomain, &types); err != nil {
+			continue
+		}
+		typeSet := make(map[string]struct{}, len(types))
+		for _, t := range types {
+			typeSet[strings.ToUpper(t)] = struct{}{}
+		}
+		existing[fullDomain] = typeSet
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to scan existing domains: %w", err)
+	}
+
+	slog.Info("Found domains with existing DNS records", "count", count)
+
+	// Filter domains list
+	var newDomains []string
+	for _, domain := range domains {
+		typeSet, ok := existing[domain]
+		if !ok {
+			newDomains = append(newDomains, domain)
+			continue
+		}
+
+		// Keep domain if any requested type is missing
+		hasAll := true
+		for _, rt := range recordTypes {
+			if _, present := typeSet[rt]; !present {
+				hasAll = false
+				break
+			}
+		}
+		if !hasAll {
+			newDomains = append(newDomains, domain)
+		}
+	}
+
+	slog.Info("Filtered domains (only-new)", "original", len(domains), "new", len(newDomains), "existing", len(domains)-len(newDomains))
+
+	return newDomains, nil
+}
+
+// parseRecordTypes parses a comma-separated list of record types.
+func parseRecordTypes(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		p = strings.ToUpper(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+func worker(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enricher, domainChan <-chan string, wg *sync.WaitGroup, stats *statsCounter, skipDays int, dnsResolver *net.Resolver, dnsTimeout time.Duration) {
+	defer wg.Done()
+
+	for domain := range domainChan {
+		ipsFound, err := processDomain(ctx, dbPool, enricher, domain, skipDays, dnsResolver, dnsTimeout)
+		if err != nil {
+			stats.incErrors()
+			slog.Error("Failed to process domain", "domain", domain, "error", err)
+		} else if ipsFound == -1 {
+			// Domain was skipped (recently processed)
+			stats.incSkipped()
+		} else if ipsFound == 0 {
+			// Domain was unresolved (saved to DB but no IPs)
+			stats.incUnresolved()
+		} else {
+			// Domain resolved successfully with IPs
+			stats.incSuccess()
+			stats.addIPs(ipsFound)
+			slog.Debug("Processed domain", "domain", domain, "ips", ipsFound)
+		}
+	}
+}
+
+type statsCounter struct {
+	mu         sync.Mutex
+	success    int64
+	errors     int64
+	skipped    int64
+	unresolved int64
+	totalIPs   int64
+	total      int64 // Total domains to process
+	lastLog    time.Time
+}
+
+func (s *statsCounter) incSuccess() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.success++
+	s.maybeLog()
+}
+
+func (s *statsCounter) incErrors() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errors++
+	s.maybeLog()
+}
+
+func (s *statsCounter) addIPs(count int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.totalIPs += int64(count)
+}
+
+func (s *statsCounter) incSkipped() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.skipped++
+	s.maybeLog()
+}
+
+func (s *statsCounter) incUnresolved() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unresolved++
+	s.maybeLog()
+}
+
+func (s *statsCounter) maybeLog() {
+	now := time.Now()
+	if s.lastLog.IsZero() || now.Sub(s.lastLog) > 5*time.Second {
+		s.lastLog = now
+		var successRate float64
+		if s.success+s.errors > 0 {
+			successRate = float64(s.success) / float64(s.success+s.errors) * 100
+		}
+		totalProcessed := s.success + s.errors + s.skipped + s.unresolved
+		var percentage float64
+		if s.total > 0 {
+			percentage = float64(totalProcessed) / float64(s.total) * 100
+		}
+		slog.Info("Progress update",
+			"processed", totalProcessed,
+			"total", s.total,
+			"percentage", fmt.Sprintf("%.2f%%", percentage),
+			"skipped", s.skipped,
+			"success", s.success,
+			"unresolved", s.unresolved,
+			"errors", s.errors,
+			"ips_found", s.totalIPs,
+			"success_rate", fmt.Sprintf("%.1f%%", successRate))
+	}
+}
+
+func (s *statsCounter) getStats() (success, errors, skipped, unresolved, ips int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.success, s.errors, s.skipped, s.unresolved, s.totalIPs
+}
+
+func processDomain(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enricher, domainName string, skipDays int, dnsResolver *net.Resolver, dnsTimeout time.Duration) (int, error) {
+	// OPTIMIZATION 1: Check skipDays before starting transaction (if we have a way to check)
+	// For now, we'll do DNS resolution first to avoid holding transaction open
+
+	// OPTIMIZATION 2: Do DNS resolution OUTSIDE transaction to reduce transaction duration
+	ctxWithTimeout, cancel := context.WithTimeout(ctx, dnsTimeout)
+	defer cancel()
+
+	var addrs []netip.Addr
+	addrs, err := dnsResolver.LookupNetIP(ctxWithTimeout, "ip4", domainName)
+	if err != nil {
+		// Domain failed to resolve - save it to database but mark as unresolved
+		slog.Debug("Failed to resolve domain", "domain", domainName, "error", err)
+		// Save unresolved domain to database (returns 0 IPs to indicate unresolved)
+		return saveUnresolvedDomain(ctx, dbPool, domainName, skipDays)
+	}
+
+	// If no IPs resolved, save as unresolved domain
+	if len(addrs) == 0 {
+		slog.Debug("Domain resolved but no IPs found", "domain", domainName)
+		return saveUnresolvedDomain(ctx, dbPool, domainName, skipDays)
+	}
+
+	mxEntries := make([]mxEntry, 0)
+	nsEntries := make([]nsEntry, 0)
+	txtValues := make([]string, 0)
+
+	populateHostEntries := func(entriesByHost map[string]*mxEntry) []mxEntry {
+		results := make([]mxEntry, 0, len(entriesByHost))
+		for _, entry := range entriesByHost {
+			results = append(results, *entry)
+		}
+		return results
+	}
+
+	mxRecords, mxErr := dnsResolver.LookupMX(ctxWithTimeout, domainName)
+	if mxErr != nil {
+		slog.Debug("No MX records found or failed to lookup MX", "domain", domainName, "error", mxErr)
+	} else {
+		entriesByHost := make(map[string]*mxEntry)
+		seenHostIPs := make(map[string]map[string]struct{})
+
+		for _, mx := range mxRecords {
+			mxHost := strings.TrimSuffix(mx.Host, ".")
+			if mxHost == "" {
+				continue
+			}
+
+			entry, exists := entriesByHost[mxHost]
+			if !exists {
+				entry = &mxEntry{
+					Host:     mxHost,
+					Priority: int(mx.Pref),
+					IPs:      make([]netip.Addr, 0),
+				}
+				entriesByHost[mxHost] = entry
+			} else if int(mx.Pref) < entry.Priority {
+				// Keep the lowest priority value if duplicates are returned
+				entry.Priority = int(mx.Pref)
+			}
+
+			mxCtx, cancel := context.WithTimeout(ctx, dnsTimeout)
+			mxHostAddrs, err := dnsResolver.LookupNetIP(mxCtx, "ip4", mxHost)
+			cancel()
+			if err != nil {
+				slog.Debug("Failed to resolve MX host", "domain", domainName, "mx_host", mxHost, "error", err)
+			} else {
+				if _, ok := seenHostIPs[mxHost]; !ok {
+					seenHostIPs[mxHost] = make(map[string]struct{})
+				}
+
+				for _, addr := range mxHostAddrs {
+					addrStr := addr.String()
+					if _, seen := seenHostIPs[mxHost][addrStr]; seen {
+						continue
+					}
+					seenHostIPs[mxHost][addrStr] = struct{}{}
+					entry.IPs = append(entry.IPs, addr)
+				}
+			}
+		}
+
+		mxEntries = populateHostEntries(entriesByHost)
+		if len(mxEntries) > 0 {
+			slog.Info("Resolved MX records", "domain", domainName, "records", len(mxEntries))
+		}
+	}
+
+	nsRecords, nsErr := dnsResolver.LookupNS(ctxWithTimeout, domainName)
+	if nsErr != nil {
+		slog.Debug("No NS records found or failed to lookup NS", "domain", domainName, "error", nsErr)
+	} else {
+		entriesByHost := make(map[string]*nsEntry)
+		seenHostIPs := make(map[string]map[string]struct{})
+
+		for _, ns := range nsRecords {
+			nsHost := strings.TrimSuffix(ns.Host, ".")
+			if nsHost == "" {
+				continue
+			}
+
+			entry, exists := entriesByHost[nsHost]
+			if !exists {
+				entry = &nsEntry{
+					Host: nsHost,
+					IPs:  make([]netip.Addr, 0),
+				}
+				entriesByHost[nsHost] = entry
+			}
+
+			nsCtx, cancel := context.WithTimeout(ctx, dnsTimeout)
+			nsHostAddrs, err := dnsResolver.LookupNetIP(nsCtx, "ip4", nsHost)
+			cancel()
+			if err != nil {
+				slog.Debug("Failed to resolve NS host", "domain", domainName, "ns_host", nsHost, "error", err)
+			} else {
+				if _, ok := seenHostIPs[nsHost]; !ok {
+					seenHostIPs[nsHost] = make(map[string]struct{})
+				}
+
+				for _, addr := range nsHostAddrs {
+					addrStr := addr.String()
+					if _, seen := seenHostIPs[nsHost][addrStr]; seen {
+						continue
+					}
+					seenHostIPs[nsHost][addrStr] = struct{}{}
+					entry.IPs = append(entry.IPs, addr)
+				}
+			}
+		}
+
+		for _, entry := range entriesByHost {
+			nsEntries = append(nsEntries, *entry)
+		}
+
+		if len(nsEntries) > 0 {
+			slog.Info("Resolved NS records", "domain", domainName, "records", len(nsEntries))
+		}
+	}
+
+	txtRecords, txtErr := dnsResolver.LookupTXT(ctxWithTimeout, domainName)
+	if txtErr != nil {
+		slog.Debug("No TXT records found or failed to lookup TXT", "domain", domainName, "error", txtErr)
+	} else {
+		for _, txt := range txtRecords {
+			if strings.TrimSpace(txt) == "" {
+				continue
+			}
+			txtValues = append(txtValues, txt)
+		}
+
+		if len(txtValues) > 0 {
+			slog.Info("Resolved TXT records", "domain", domainName, "records", len(txtValues))
+		}
+	}
+
+	const maxRetries = 3
+	var lastErr error
+
+	for retry := 0; retry < maxRetries; retry++ {
+		if retry > 0 {
+			// Exponential backoff
+			backoff := time.Duration(retry) * 50 * time.Millisecond
+			time.Sleep(backoff)
+			slog.Debug("Retrying domain", "domain", domainName, "attempt", retry+1)
+		}
+
+		ipsFound, err := processDomainWithRetry(ctx, dbPool, enricher, domainName, skipDays, addrs, mxEntries, nsEntries, txtValues)
+		if err == nil {
+			return ipsFound, nil
+		}
+
+		// Check if it's a deadlock error
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			if pgErr.Code == "40P01" { // Deadlock detected
+				lastErr = err
+				slog.Debug("Deadlock detected, retrying", "domain", domainName, "retry", retry+1)
+				continue
+			}
+		}
+		// Not a deadlock, return immediately
+		return 0, err
+	}
+
+	return 0, fmt.Errorf("failed after %d retries: %w", maxRetries, lastErr)
+}
+
+// saveUnresolvedDomain saves a domain that failed to resolve to the database
+// Returns 0 IPs to indicate the domain is unresolved
+func saveUnresolvedDomain(ctx context.Context, dbPool *db.Pool, domainName string, skipDays int) (int, error) {
+	// Start transaction
+	tx, err := dbPool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Parse domain into base domain and subdomain
+	parsed := domain.ParseDomain(domainName)
+	if parsed == nil {
+		return 0, fmt.Errorf("invalid domain name: %s", domainName)
+	}
+
+	// OPTIMIZATION: Combine base_domain and subdomain operations into a single query using CTE
+	// This reduces network round trips from 2 to 1
+	// IMPORTANT: Only set resolved = FALSE if the subdomain has no DNS records
+	// If it has DNS records from a previous successful resolution, keep resolved = TRUE
+	var subdomainID int64
+	var lastSeen time.Time
+	var hasDNSRecords bool
+	err = tx.QueryRow(ctx,
+		`WITH base_domain AS (
+			INSERT INTO base_domains (domain_name, tld, last_seen)
+			VALUES ($1, $2, NOW())
+			ON CONFLICT (domain_name) DO UPDATE SET last_seen = NOW()
+			RETURNING base_domain_id
+		),
+		subdomain_insert AS (
+			INSERT INTO subdomains (base_domain_id, subdomain_name, full_domain_name, last_seen, resolved)
+			SELECT base_domain_id, $3, $4, NOW(), FALSE
+			FROM base_domain
+			ON CONFLICT (full_domain_name) DO UPDATE SET last_seen = NOW()
+			RETURNING subdomain_id, last_seen
+		)
+		SELECT subdomain_id, last_seen,
+			EXISTS (SELECT 1 FROM dns_records dr WHERE dr.subdomain_id = subdomain_insert.subdomain_id) as has_dns_records
+		FROM subdomain_insert`,
+		parsed.BaseDomain, parsed.TLD, parsed.Subdomain, parsed.FullDomain).Scan(&subdomainID, &lastSeen, &hasDNSRecords)
+	if err != nil {
+		return 0, fmt.Errorf("failed to insert base domain and subdomain: %w", err)
+	}
+
+	// If the subdomain has DNS records from a previous resolution, update resolved = TRUE
+	// This ensures data consistency: if DNS records exist, the subdomain should be marked as resolved
+	if hasDNSRecords {
+		_, err = tx.Exec(ctx,
+			`UPDATE subdomains SET resolved = TRUE WHERE subdomain_id = $1`,
+			subdomainID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to update resolved flag: %w", err)
+		}
+	}
+
+	// Check if domain was recently processed (skipDays optimization)
+	if skipDays > 0 && !lastSeen.IsZero() {
+		daysSinceLastSeen := time.Since(lastSeen).Hours() / 24
+		if daysSinceLastSeen < float64(skipDays) {
+			// Domain was recently processed, skip but still update timestamp
+			if err := tx.Commit(ctx); err != nil {
+				return 0, fmt.Errorf("failed to commit: %w", err)
+			}
+			// Return -1 as a special value to indicate skipped (caller will handle)
+			return -1, nil
+		}
+	}
+
+	// Commit transaction (domain saved, but no IPs/hosts/DNS records)
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("failed to commit: %w", err)
+	}
+
+	// Return 0 to indicate unresolved (no IPs found)
+	return 0, nil
+}
+
+func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoip.Enricher, domainName string, skipDays int, addrs []netip.Addr, mxEntries []mxEntry, nsEntries []nsEntry, txtValues []string) (int, error) {
+	// Start transaction with READ COMMITTED isolation level (default, but explicit)
+	tx, err := dbPool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Parse domain into base domain and subdomain
+	parsed := domain.ParseDomain(domainName)
+	if parsed == nil {
+		return 0, fmt.Errorf("invalid domain name: %s", domainName)
+	}
+
+	// OPTIMIZATION: Combine base_domain and subdomain operations into a single query using CTE
+	// This reduces network round trips from 2 to 1
+	var subdomainID int64
+	var lastSeen time.Time
+	err = tx.QueryRow(ctx,
+		`WITH base_domain AS (
+			INSERT INTO base_domains (domain_name, tld, last_seen)
+			VALUES ($1, $2, NOW())
+			ON CONFLICT (domain_name) DO UPDATE SET last_seen = NOW()
+			RETURNING base_domain_id
+		)
+		INSERT INTO subdomains (base_domain_id, subdomain_name, full_domain_name, last_seen, resolved)
+		SELECT base_domain_id, $3, $4, NOW(), TRUE
+		FROM base_domain
+		ON CONFLICT (full_domain_name) DO UPDATE SET last_seen = NOW(), resolved = TRUE
+		RETURNING subdomain_id, last_seen`,
+		parsed.BaseDomain, parsed.TLD, parsed.Subdomain, parsed.FullDomain).Scan(&subdomainID, &lastSeen)
+	if err != nil {
+		return 0, fmt.Errorf("failed to insert base domain and subdomain: %w", err)
+	}
+
+	// OPTIMIZATION 3: Skip processing if domain was recently processed
+	if skipDays > 0 && !lastSeen.IsZero() {
+		daysSinceLastSeen := time.Since(lastSeen).Hours() / 24
+		if daysSinceLastSeen < float64(skipDays) {
+			// Domain was recently processed, skip but still update timestamp
+			if err := tx.Commit(ctx); err != nil {
+				return 0, fmt.Errorf("failed to commit: %w", err)
+			}
+			// Return -1 as a special value to indicate skipped (caller will handle)
+			return -1, nil
+		}
+	}
+
+	ipv4Count := 0
+	hostsCreated := 0
+	hostsUpdated := 0
+	recordTypeCounts := make(map[string]int)
+
+	// Prepare DNS record batch for collection
+	type dnsRecord struct {
+		hostID     *int64
+		recordType string
+		target     string
+		priority   *int
+		txtValue   *string
+	}
+	var dnsRecords []dnsRecord
+
+	// DEADLOCK PREVENTION: Sort IPs by lock ID to ensure consistent lock acquisition order
+	// This prevents deadlocks when multiple transactions process domains with overlapping IPs
+	type addrWithLock struct {
+		addr   netip.Addr
+		lockID int64
+	}
+
+	processAddrLocks := func(addresses []netip.Addr, recordType string, target string, recordPriority *int, countIPv4 bool) error {
+		if len(addresses) == 0 {
+			return nil
+		}
+
+		addrLocks := make([]addrWithLock, 0, len(addresses))
+		for _, addr := range addresses {
+			addrLocks = append(addrLocks, addrWithLock{
+				addr:   addr,
+				lockID: ipToLockID(addr.String()),
+			})
+		}
+
+		// Sort by lockID to ensure all transactions acquire locks in the same order
+		sort.Slice(addrLocks, func(i, j int) bool {
+			return addrLocks[i].lockID < addrLocks[j].lockID
+		})
+
+		for _, addrLock := range addrLocks {
+			if countIPv4 {
+				// addr is already IPv4 (we used "ip4" in LookupNetIP)
+				ipv4Count++
+			}
+
+			// Acquire advisory lock in sorted order (prevents deadlocks)
+			if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", addrLock.lockID); err != nil {
+				return fmt.Errorf("failed to acquire lock: %w", err)
+			}
+
+			// Convert netip.Addr to net.IP for GeoIP enricher
+			ip := net.IP(addrLock.addr.AsSlice())
+
+			// Enrich IP (GeoIP lookups are fast, but could be cached if needed)
+			geoData, err := enricher.Enrich(ip)
+			if err != nil {
+				slog.Debug("Failed to enrich IP", "ip", addrLock.addr.String(), "error", err)
+				geoData = &geoip.GeoData{}
+			}
+
+			// Insert or update host (now serialized by advisory lock)
+			var hostID int64
+			var firstSeen time.Time
+			var isNewHost bool
+			err = tx.QueryRow(ctx,
+				`INSERT INTO hosts (ip_address, country_code, city, continent_code, asn, organization, last_seen)
+				 VALUES ($1, $2, $3, $4, $5, $6, NOW())
+				 ON CONFLICT (ip_address) DO UPDATE SET 
+					last_seen = NOW(),
+					country_code = COALESCE(EXCLUDED.country_code, hosts.country_code),
+					city = COALESCE(EXCLUDED.city, hosts.city),
+					continent_code = COALESCE(EXCLUDED.continent_code, hosts.continent_code),
+					asn = COALESCE(EXCLUDED.asn, hosts.asn),
+					organization = COALESCE(EXCLUDED.organization, hosts.organization)
+				 RETURNING host_id, first_seen`,
+				addrLock.addr.String(), // Use netip.Addr.String() - more efficient
+				nullString(geoData.CountryCode),
+				nullString(geoData.City),
+				nullString(geoData.ContinentCode),
+				nullInt64(int64(geoData.ASN)),
+				nullString(geoData.Organization),
+			).Scan(&hostID, &firstSeen)
+			if err != nil {
+				return fmt.Errorf("failed to insert host: %w", err)
+			}
+
+			// Check if this is a new host (first_seen is very recent)
+			if time.Since(firstSeen) < 1*time.Second {
+				isNewHost = true
+				hostsCreated++
+			} else {
+				hostsUpdated++
+			}
+
+			// Collect DNS record for batch insert
+			hostIDCopy := hostID
+			var priorityCopy *int
+			if recordPriority != nil {
+				p := *recordPriority
+				priorityCopy = &p
+			}
+
+			record := dnsRecord{
+				hostID:     &hostIDCopy,
+				recordType: recordType,
+				target:     target,
+				priority:   priorityCopy,
+			}
+
+			dnsRecords = append(dnsRecords, record)
+			recordTypeCounts[recordType]++
+
+			if isNewHost {
+				slog.Debug("Created new host", "ip", addrLock.addr.String(), "record_type", recordType, "country", geoData.CountryCode, "asn", geoData.ASN)
+			}
+		}
+
+		return nil
+	}
+
+	// Process primary A records
+	if err := processAddrLocks(addrs, "A", "", nil, true); err != nil {
+		return 0, err
+	}
+
+	// Process MX record IPs (if any)
+	for _, entry := range mxEntries {
+		priority := entry.Priority
+		if err := processAddrLocks(entry.IPs, "MX", entry.Host, &priority, false); err != nil {
+			return 0, err
+		}
+
+		if len(entry.IPs) == 0 {
+			p := entry.Priority
+			record := dnsRecord{
+				recordType: "MX",
+				target:     entry.Host,
+				priority:   &p,
+			}
+			dnsRecords = append(dnsRecords, record)
+			recordTypeCounts["MX"]++
+			slog.Info("Stored MX record without IP", "domain", domainName, "host", entry.Host, "priority", entry.Priority)
+		}
+	}
+
+	// Process NS record IPs (if any)
+	for _, entry := range nsEntries {
+		if err := processAddrLocks(entry.IPs, "NS", entry.Host, nil, false); err != nil {
+			return 0, err
+		}
+
+		if len(entry.IPs) == 0 {
+			record := dnsRecord{
+				recordType: "NS",
+				target:     entry.Host,
+			}
+			dnsRecords = append(dnsRecords, record)
+			recordTypeCounts["NS"]++
+			slog.Info("Stored NS record without IP", "domain", domainName, "host", entry.Host)
+		}
+	}
+
+	// Store TXT records (no IP address)
+	for _, txt := range txtValues {
+		txtCopy := txt
+		record := dnsRecord{
+			recordType: "TXT",
+			txtValue:   &txtCopy,
+		}
+		dnsRecords = append(dnsRecords, record)
+		recordTypeCounts["TXT"]++
+		slog.Info("Stored TXT record", "domain", domainName, "value", txt)
+	}
+
+	// OPTIMIZATION: Batch DNS record inserts to reduce network round trips
+	// Use a single INSERT with VALUES clause instead of multiple individual inserts
+	if len(dnsRecords) > 0 {
+		// Deduplicate DNS records by host, record type, target, priority, and TXT value to prevent conflicts
+		uniqueRecords := make(map[string]bool)
+		uniqueDNSRecords := make([]dnsRecord, 0, len(dnsRecords))
+		for _, record := range dnsRecords {
+			hostKey := "nil"
+			if record.hostID != nil {
+				hostKey = fmt.Sprintf("%d", *record.hostID)
+			}
+			priorityKey := "nil"
+			if record.priority != nil {
+				priorityKey = fmt.Sprintf("%d", *record.priority)
+			}
+			txtKey := "nil"
+			if record.txtValue != nil {
+				txtKey = *record.txtValue
+			}
+			key := fmt.Sprintf("%s|%s|%s|%s|%s", record.recordType, hostKey, record.target, priorityKey, txtKey)
+			if !uniqueRecords[key] {
+				uniqueRecords[key] = true
+				uniqueDNSRecords = append(uniqueDNSRecords, record)
+			}
+		}
+
+		// Build VALUES clause and arguments for batch insert
+		values := make([]interface{}, 0, len(uniqueDNSRecords)*6)
+		placeholders := make([]string, 0, len(uniqueDNSRecords))
+		argNum := 1
+		for _, record := range uniqueDNSRecords {
+			placeholders = append(placeholders, fmt.Sprintf("($%d, $%d, $%d, NOW(), $%d, $%d, $%d)", argNum, argNum+1, argNum+2, argNum+3, argNum+4, argNum+5))
+			values = append(values, subdomainID)
+			if record.hostID != nil {
+				values = append(values, *record.hostID)
+			} else {
+				values = append(values, nil)
+			}
+			values = append(values, record.recordType, record.target)
+			if record.priority != nil {
+				values = append(values, *record.priority)
+			} else {
+				values = append(values, nil)
+			}
+			if record.txtValue != nil {
+				values = append(values, *record.txtValue)
+			} else {
+				values = append(values, nil)
+			}
+			argNum += 6
+		}
+
+		query := fmt.Sprintf(`INSERT INTO dns_records (subdomain_id, host_id, record_type, last_resolved, record_target, record_priority, txt_value)
+		 VALUES %s
+		 ON CONFLICT (subdomain_id, record_type, record_target, host_id, record_priority, txt_value)
+		 DO UPDATE SET last_resolved = NOW(),
+		              record_priority = EXCLUDED.record_priority,
+		              txt_value = EXCLUDED.txt_value`,
+			strings.Join(placeholders, ", "))
+
+		if _, err = tx.Exec(ctx, query, values...); err != nil {
+			return 0, fmt.Errorf("failed to batch insert DNS records: %w", err)
+		}
+	}
+
+	// Commit transaction
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	if ipv4Count > 0 || len(recordTypeCounts) > 0 {
+		slog.Info("Domain processed",
+			"domain", domainName,
+			"ips", ipv4Count,
+			"hosts_created", hostsCreated,
+			"hosts_updated", hostsUpdated,
+			"records", recordTypeCounts)
+	}
+
+	return ipv4Count, nil
+}
+
+// createDNSResolver creates a DNS resolver with optional custom DNS server
+func createDNSResolver(dnsServer string) *net.Resolver {
+	resolver := &net.Resolver{
+		PreferGo: true, // Use Go's DNS resolver instead of system resolver
+	}
+
+	// If custom DNS server is specified, use it
+	if dnsServer != "" {
+		// Ensure port is specified
+		if _, _, err := net.SplitHostPort(dnsServer); err != nil {
+			// No port specified, add default port 53
+			dnsServer = net.JoinHostPort(dnsServer, "53")
+		}
+
+		resolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{
+				Timeout: 3 * time.Second, // Connection timeout
+			}
+			return d.DialContext(ctx, network, dnsServer)
+		}
+		slog.Info("Using custom DNS server", "server", dnsServer)
+	} else {
+		slog.Info("Using system DNS resolver")
+	}
+
+	return resolver
+}
+
+// ipToLockID converts an IP address string to a 64-bit integer for advisory lock
+func ipToLockID(ipStr string) int64 {
+	hash := md5.Sum([]byte(ipStr))
+	// Use first 8 bytes to create a 64-bit integer
+	return int64(binary.BigEndian.Uint64(hash[:8]))
+}
+
+func nullString(s string) interface{} {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func nullInt64(n int64) interface{} {
+	if n == 0 {
+		return nil
+	}
+	return n
+}

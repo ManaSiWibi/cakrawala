@@ -1,0 +1,30 @@
+# Binaries
+/api
+/grabber
+/resolver
+/scanner
+
+# GeoIP databases
+*.mmdb
+
+# Large data files
+domain2multi-*.txt
+goid-domain.txt
+govth-domain.txt
+data/domain2multi-*.txt
+data/goid-domain.txt
+data/govth-domain.txt
+data/govmy-domain.txt
+data/govsg-domain.txt
+data/govph-domain.txt
+data/govkh-domain.txt
+data/govau-domain.txt
+data/gouvfr-domain.txt
+data/govus-domain.txt
+
+# Environment
+.env
+.env.local
+
+# OS
+.DS_Store
