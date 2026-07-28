@@ -2,13 +2,6 @@ package models
 
 import "time"
 
-// Domain represents a domain name (legacy - kept for backward compatibility)
-type Domain struct {
-	DomainID   int64     `json:"domain_id"`
-	DomainName string    `json:"domain_name"`
-	FirstSeen  time.Time `json:"first_seen"`
-}
-
 // BaseDomain represents a root/base domain
 type BaseDomain struct {
 	BaseDomainID   int64     `json:"base_domain_id"`

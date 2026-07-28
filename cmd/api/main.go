@@ -41,18 +41,35 @@ func main() {
 	defer dbPool.Close()
 
 	// Setup HTTP handlers
-	http.HandleFunc("/search", handleSearch(dbPool))
-	http.HandleFunc("/host/", handleHost(dbPool))
-	http.HandleFunc("/domains", handleDomains(dbPool))
-	http.HandleFunc("/domains/", handleDomainDetail(dbPool))
-	http.HandleFunc("/health", handleHealth(dbPool))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/search", handleSearch(dbPool))
+	mux.HandleFunc("/host/", handleHost(dbPool))
+	mux.HandleFunc("/domains", handleDomains(dbPool))
+	mux.HandleFunc("/domains/", handleDomainDetail(dbPool))
+	mux.HandleFunc("/health", handleHealth(dbPool))
 
 	addr := ":" + *port
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	slog.Info("Starting API server", "addr", addr)
-	if err := http.ListenAndServe(addr, nil); err != nil {
+	if err := server.ListenAndServe(); err != nil {
 		slog.Error("Server failed", "error", err)
 		os.Exit(1)
 	}
+}
+
+// requestContext returns a bounded context for a request, derived from the request's
+// own context so client disconnects/cancellations are honored, instead of the previous
+// context.Background() which could let a slow query run forever.
+func requestContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), 10*time.Second)
 }
 
 func handleSearch(dbPool *db.Pool) http.HandlerFunc {
@@ -87,14 +104,16 @@ func handleSearch(dbPool *db.Pool) http.HandlerFunc {
 			return
 		}
 
-		ctx := context.Background()
+		ctx, cancel := requestContext(r)
+		defer cancel()
 
 		// Build SQL query
-		baseSQL := `SELECT h.ip_address, s.port, s.protocol, s.software, s.version, 
-					s.banner_raw, h.country_code, h.city, h.continent_code, h.asn, h.organization,
+		baseSQL := `SELECT host(h.ip_address), s.port, s.protocol, s.software, s.version,
+					s.banner_raw, h.country_code, h.city, h.continent_code, h.asn, a.organization,
 					s.first_seen, s.last_seen
 					FROM services s
-					JOIN hosts h ON s.host_id = h.host_id`
+					JOIN hosts h ON s.host_id = h.host_id
+					LEFT JOIN asns a ON a.asn = h.asn`
 
 		whereClause, params := q.BuildSQL()
 		if whereClause != "" {
@@ -197,13 +216,16 @@ func handleHost(dbPool *db.Pool) http.HandlerFunc {
 			return
 		}
 
-		ctx := context.Background()
+		ctx, cancel := requestContext(r)
+		defer cancel()
 
 		// Get host details
 		var host models.Host
 		err := dbPool.QueryRow(ctx,
-			`SELECT host_id, ip_address, country_code, city, asn, organization, first_seen, last_seen
-			 FROM hosts WHERE ip_address = $1`,
+			`SELECT h.host_id, host(h.ip_address), h.country_code, h.city, h.asn, a.organization, h.first_seen, h.last_seen
+			 FROM hosts h
+			 LEFT JOIN asns a ON a.asn = h.asn
+			 WHERE h.ip_address = $1`,
 			ip).Scan(
 			&host.HostID, &host.IPAddress, &host.CountryCode,
 			&host.City, &host.ASN, &host.Organization,
@@ -214,10 +236,11 @@ func handleHost(dbPool *db.Pool) http.HandlerFunc {
 			return
 		}
 
-		// Get services for this host
+		// Get services for this host (bounded: a host can have at most 65535 ports,
+		// but cap defensively since this endpoint has no pagination params)
 		rows, err := dbPool.Query(ctx,
 			`SELECT service_id, host_id, port, protocol, banner_raw, software, version, first_seen, last_seen
-			 FROM services WHERE host_id = $1 ORDER BY port`,
+			 FROM services WHERE host_id = $1 ORDER BY port LIMIT 2000`,
 			host.HostID)
 		if err != nil {
 			slog.Error("Query failed", "error", err)
@@ -305,7 +328,8 @@ func handleDomains(dbPool *db.Pool) http.HandlerFunc {
 			}
 		}
 
-		ctx := context.Background()
+		ctx, cancel := requestContext(r)
+		defer cancel()
 
 		// Build query
 		baseSQL := `SELECT bd.base_domain_id, bd.domain_name, bd.tld, bd.first_seen, bd.last_seen,
@@ -391,7 +415,21 @@ func handleDomainDetail(dbPool *db.Pool) http.HandlerFunc {
 			return
 		}
 
-		ctx := context.Background()
+		ctx, cancel := requestContext(r)
+		defer cancel()
+
+		limit := 1000
+		if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
+			if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 5000 {
+				limit = l
+			}
+		}
+		offset := 0
+		if offsetStr := r.URL.Query().Get("offset"); offsetStr != "" {
+			if o, err := strconv.Atoi(offsetStr); err == nil && o >= 0 {
+				offset = o
+			}
+		}
 
 		// Check if this is a request for subdomains only
 		if len(parts) > 1 && parts[1] == "subdomains" {
@@ -412,8 +450,9 @@ func handleDomainDetail(dbPool *db.Pool) http.HandlerFunc {
 				 LEFT JOIN dns_records dr ON s.subdomain_id = dr.subdomain_id
 				 WHERE s.base_domain_id = $1
 				 GROUP BY s.subdomain_id, s.base_domain_id, s.subdomain_name, s.full_domain_name, s.first_seen, s.last_seen
-				 ORDER BY s.last_seen DESC`,
-				baseDomainID)
+				 ORDER BY s.last_seen DESC
+				 LIMIT $2 OFFSET $3`,
+				baseDomainID, limit, offset)
 			if err != nil {
 				slog.Error("Query failed", "error", err)
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -436,10 +475,20 @@ func handleDomainDetail(dbPool *db.Pool) http.HandlerFunc {
 				subdomains = append(subdomains, subdomain)
 			}
 
+			var total int
+			if err := dbPool.QueryRow(ctx,
+				"SELECT COUNT(*) FROM subdomains WHERE base_domain_id = $1", baseDomainID).Scan(&total); err != nil {
+				slog.Error("Count query failed", "error", err)
+				total = len(subdomains)
+			}
+
 			response := map[string]interface{}{
 				"base_domain": domainName,
 				"subdomains":  subdomains,
 				"count":       len(subdomains),
+				"total":       total,
+				"limit":       limit,
+				"offset":      offset,
 			}
 
 			w.Header().Set("Content-Type", "application/json")
@@ -465,7 +514,8 @@ func handleDomainDetail(dbPool *db.Pool) http.HandlerFunc {
 			return
 		}
 
-		// Get all subdomains
+		// Get subdomains (paginated - a base domain can have far more subdomains than
+		// fit comfortably in one response)
 		rows, err := dbPool.Query(ctx,
 			`SELECT s.subdomain_id, s.base_domain_id, s.subdomain_name, s.full_domain_name,
 			 s.first_seen, s.last_seen, COUNT(DISTINCT dr.host_id) as ip_count
@@ -473,8 +523,9 @@ func handleDomainDetail(dbPool *db.Pool) http.HandlerFunc {
 			 LEFT JOIN dns_records dr ON s.subdomain_id = dr.subdomain_id
 			 WHERE s.base_domain_id = $1
 			 GROUP BY s.subdomain_id, s.base_domain_id, s.subdomain_name, s.full_domain_name, s.first_seen, s.last_seen
-			 ORDER BY s.last_seen DESC`,
-			baseDomain.BaseDomainID)
+			 ORDER BY s.last_seen DESC
+			 LIMIT $2 OFFSET $3`,
+			baseDomain.BaseDomainID, limit, offset)
 		if err != nil {
 			slog.Error("Query failed", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)

@@ -9,7 +9,7 @@ if [ -f .env ]; then
     source .env
 fi
 
-DATABASE_URL="postgres://postgres@localhost:5432/scanbase"
+DATABASE_URL="${DATABASE_URL:-postgres://postgres@localhost:5432/scanbase}"
 
 # Extract database name from DATABASE_URL
 DB_NAME=$(echo "$DATABASE_URL" | sed -n 's/.*\/\([^?]*\).*/\1/p')
@@ -45,8 +45,8 @@ psql "$DB_CONN_STR/postgres" -c "DROP DATABASE IF EXISTS $DB_NAME;" || true
 echo "Creating database..."
 psql "$DB_CONN_STR/postgres" -c "CREATE DATABASE $DB_NAME;"
 
-echo "Applying schema..."
-psql "$DATABASE_URL" < migrations/schema.sql
+echo "Applying schema and migrations..."
+./migrate.sh
 
 echo "Database reset complete!"
 echo "You can now run the resolver, scanner, and grabber."

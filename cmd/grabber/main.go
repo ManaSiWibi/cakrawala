@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"crypto/md5"
 	"crypto/sha256"
 	"log/slog"
 
@@ -670,7 +672,7 @@ func fetchSecurityTxt(ctx context.Context, scheme, host string, port int) map[st
 		if err != nil {
 			continue
 		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.3")
+		req.Header.Set("User-Agent", "cakrawala-grabber/1.0 (+security.txt check)")
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -878,8 +880,8 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 
 	if useDomainForTLS && port == 443 {
 		// Join with DNS records to get domain names for TLS/HTTPS
-		query = `SELECT h.ip_address, s.port, s.service_id, s.host_id,
-				COALESCE(sd.full_domain_name, h.ip_address) as target_name
+		query = `SELECT host(h.ip_address), s.port, s.service_id, s.host_id,
+				COALESCE(sd.full_domain_name, host(h.ip_address)) as target_name
 		 FROM services s
 		 JOIN hosts h ON s.host_id = h.host_id
 		 LEFT JOIN LATERAL (
@@ -896,7 +898,7 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 		argIndex = 3
 	} else {
 		// For non-TLS or when not using domains, just get IP addresses
-		query = `SELECT h.ip_address, s.port, s.service_id, s.host_id, h.ip_address as target_name
+		query = `SELECT host(h.ip_address), s.port, s.service_id, s.host_id, host(h.ip_address) as target_name
 		 FROM services s
 		 JOIN hosts h ON s.host_id = h.host_id
 		 WHERE s.port = $1
@@ -2173,42 +2175,31 @@ type grabResult struct {
 	metadata       map[string]interface{}
 }
 
-func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabResult, wg *sync.WaitGroup) {
-	defer wg.Done()
+// serviceUpsertItem holds one pending services write plus how many times it's
+// already failed, so failed writes can be retried instead of silently dropped.
+type serviceUpsertItem struct {
+	hostID         int64
+	protocol       string
+	port           int
+	banner         string
+	software       string
+	version        string
+	httpStatusCode *int
+	httpBodyRaw    string
+	metadataJSON   []byte
+	certificate    string
+	attempts       int
+}
 
-	const batchSize = 5
-	const flushInterval = 5 * time.Second // Flush batch every 5 seconds even if not full
-	batch := &pgx.Batch{}
-	count := 0
-	savedCount := 0
-	lastFlushTime := time.Now()
+// serviceLockID derives a stable advisory-lock key for a (host_id, port) pair,
+// mirroring the resolver's ipToLockID pattern.
+func serviceLockID(hostID int64, port int) int64 {
+	hash := md5.Sum([]byte(fmt.Sprintf("%d:%d", hostID, port)))
+	return int64(binary.BigEndian.Uint64(hash[:8]))
+}
 
-	// Use a two-step approach in a CTE to handle protocol updates:
-	// 1. Delete the old service entry if protocol doesn't match (e.g., 'tcp' -> 'https')
-	// 2. Insert/update the service with the correct protocol
-	// This ensures we update existing services instead of leaving duplicates
-	// SQL parameters order:
-	// $1 = hostID
-	// $2 = protocol
-	// $3 = port
-	// $4 = banner
-	// $5 = software
-	// $6 = version
-	// $7 = httpStatusCode
-	// $8 = httpBodyRaw
-	// $9 = metadataJSON
-	// $10 = certificate
-	// SQL to handle protocol updates:
-	// 1. Delete old service entries with different protocols (e.g., 'tcp' -> 'https')
-	// 2. Insert/update the service with the correct protocol
-	// Note: We delete first to avoid constraint violations, then insert/update
-	upsertSQL := `WITH delete_old AS (
-        DELETE FROM services 
-        WHERE host_id = $1 AND port = $3 AND protocol != $2
-        RETURNING host_id, port, protocol
-    )
-	INSERT INTO services (host_id, port, protocol, banner_raw, software, version, http_status_code, http_body_raw, certificate, metadata, last_seen)
-	VALUES ($1, $3, $2, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7, NULLIF($8, ''), NULLIF($10, ''), $9, NOW())
+const insertServiceSQL = `INSERT INTO services (host_id, port, protocol, banner_raw, software, version, http_status_code, http_body_raw, certificate, metadata, last_seen)
+	VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7, NULLIF($8, ''), NULLIF($9, ''), $10, NOW())
 	ON CONFLICT (host_id, port, protocol) DO UPDATE SET
 		banner_raw = COALESCE(NULLIF(EXCLUDED.banner_raw, ''), services.banner_raw),
 		software = COALESCE(NULLIF(EXCLUDED.software, ''), services.software),
@@ -2219,23 +2210,99 @@ func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabRe
 		metadata = COALESCE(EXCLUDED.metadata, services.metadata),
 		last_seen = NOW()`
 
+// upsertService replaces any existing row for (host_id, port) that has a
+// different protocol (e.g. the scanner's generic 'tcp' placeholder becoming
+// 'https' once grabber identifies it) and writes/updates the current one.
+// The delete and insert run inside one explicit transaction guarded by a
+// pg_advisory_xact_lock keyed on (host_id, port), so two grabber processes
+// running different --protocol values against overlapping targets can't
+// race each other's delete against the other's insert.
+func upsertService(ctx context.Context, dbPool *db.Pool, item serviceUpsertItem) error {
+	tx, err := dbPool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) // no-op once committed
+
+	lockID := serviceLockID(item.hostID, item.port)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockID); err != nil {
+		return fmt.Errorf("acquire lock: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM services WHERE host_id = $1 AND port = $2 AND protocol != $3`,
+		item.hostID, item.port, item.protocol,
+	); err != nil {
+		return fmt.Errorf("delete old protocol row: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, insertServiceSQL,
+		item.hostID, item.port, item.protocol, item.banner, item.software, item.version,
+		item.httpStatusCode, item.httpBodyRaw, item.certificate, item.metadataJSON,
+	); err != nil {
+		return fmt.Errorf("upsert service: %w", err)
+	}
+
+	return tx.Commit(ctx)
+}
+
+func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabResult, wg *sync.WaitGroup) {
+	defer wg.Done()
+
+	const batchSize = 5
+	const flushInterval = 5 * time.Second // Flush batch every 5 seconds even if not full
+	const maxAttempts = 3                 // drop an item only after repeated failures, not on the first hiccup
+
+	var pending []serviceUpsertItem
+	count := 0
+	savedCount := 0
+	droppedCount := 0
+	lastFlushTime := time.Now()
+
+	// flush applies every pending item, requeuing ones that fail (up to
+	// maxAttempts) instead of discarding them - a transient DB error
+	// shouldn't silently lose a freshly-grabbed banner/cert/software result.
+	flush := func(reason string) {
+		if len(pending) == 0 {
+			return
+		}
+		var retry []serviceUpsertItem
+		failed := 0
+		for _, item := range pending {
+			if err := upsertService(ctx, dbPool, item); err != nil {
+				failed++
+				item.attempts++
+				if item.attempts >= maxAttempts {
+					slog.Error("Dropping service update after repeated failures",
+						"host_id", item.hostID, "port", item.port, "protocol", item.protocol,
+						"attempts", item.attempts, "error", err)
+					droppedCount++
+					continue
+				}
+				slog.Warn("Service update failed, will retry",
+					"host_id", item.hostID, "port", item.port, "protocol", item.protocol,
+					"attempts", item.attempts, "error", err)
+				retry = append(retry, item)
+				continue
+			}
+			savedCount++
+		}
+		if failed > 0 {
+			slog.Error("Batch flush had failures", "reason", reason, "batch_size", len(pending), "failed", failed, "requeued", len(retry), "dropped", droppedCount)
+		} else {
+			slog.Info("Batch saved to database", "batch_size", len(pending), "total_saved", savedCount, "total_queued", count, "reason", reason)
+		}
+		pending = retry
+		lastFlushTime = time.Now()
+	}
+
 	for {
 		select {
 		case result, ok := <-resultChan:
 			if !ok {
 				// Channel closed, immediately flush remaining batch and exit
-				if batch.Len() > 0 {
-					slog.Info("Channel closed, flushing final batch", "batch_size", batch.Len(), "total_queued", count)
-					if err := sendBatch(ctx, dbPool, batch); err != nil {
-						slog.Error("Failed to send final batch", "error", err, "batch_size", batch.Len())
-					} else {
-						savedCount += batch.Len()
-						slog.Info("Final batch saved to database", "batch_size", batch.Len(), "total_saved", savedCount)
-					}
-				} else {
-					slog.Debug("Channel closed, no pending batch to flush")
-				}
-				slog.Info("Worker completed", "processed", count, "saved", savedCount)
+				flush("channel closed")
+				slog.Info("Worker completed", "processed", count, "saved", savedCount, "dropped", droppedCount)
 				return
 			}
 
@@ -2257,92 +2324,33 @@ func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabRe
 				}
 			}
 
-			batch.Queue(upsertSQL, result.hostID, result.protocol, result.port,
-				result.banner, result.software, result.version, result.httpStatusCode, result.httpBodyRaw, metadataJSON, result.certificate)
+			pending = append(pending, serviceUpsertItem{
+				hostID: result.hostID, protocol: result.protocol, port: result.port,
+				banner: result.banner, software: result.software, version: result.version,
+				httpStatusCode: result.httpStatusCode, httpBodyRaw: result.httpBodyRaw,
+				metadataJSON: metadataJSON, certificate: result.certificate,
+			})
 			count++
 
 			// Check if we should flush: either batch is full OR enough time has passed
-			shouldFlush := batch.Len() >= batchSize
+			shouldFlush := len(pending) >= batchSize
 			timeSinceLastFlush := time.Since(lastFlushTime)
-			if !shouldFlush && batch.Len() > 0 && timeSinceLastFlush >= flushInterval {
+			if !shouldFlush && len(pending) > 0 && timeSinceLastFlush >= flushInterval {
 				shouldFlush = true
-				slog.Debug("Flushing batch due to time interval", "batch_size", batch.Len(), "time_since_last_flush", timeSinceLastFlush)
+				slog.Debug("Flushing batch due to time interval", "batch_size", len(pending), "time_since_last_flush", timeSinceLastFlush)
 			}
 
 			if shouldFlush {
-				if batch.Len() >= batchSize {
-					slog.Debug("Batch reached size threshold, sending to database", "batch_size", batch.Len(), "batch_size_threshold", batchSize)
-				}
-				if err := sendBatch(ctx, dbPool, batch); err != nil {
-					slog.Error("Failed to send batch", "error", err, "batch_size", batch.Len(), "total_queued", count)
-					// Don't reset batch on error - keep items for retry or final flush
-					// But create new batch to avoid accumulating too many failed items
-					batch = &pgx.Batch{}
-				} else {
-					savedCount += batch.Len()
-					slog.Info("Batch saved to database", "batch_size", batch.Len(), "total_saved", savedCount, "total_queued", count)
-					batch = &pgx.Batch{}
-					lastFlushTime = time.Now()
-				}
+				flush("size/interval")
 			} else if count%50 == 0 {
 				// Log progress every 50 items queued
-				slog.Debug("Batch progress", "queued", count, "current_batch_size", batch.Len(), "batch_threshold", batchSize, "time_since_last_flush", timeSinceLastFlush)
+				slog.Debug("Batch progress", "queued", count, "current_batch_size", len(pending), "batch_threshold", batchSize, "time_since_last_flush", timeSinceLastFlush)
 			}
 		case <-ctx.Done():
 			// Context cancelled, immediately flush remaining batch and exit
-			if batch.Len() > 0 {
-				slog.Info("Shutdown requested, flushing remaining batch", "batch_size", batch.Len(), "total_queued", count)
-				if err := sendBatch(ctx, dbPool, batch); err != nil {
-					slog.Error("Failed to send final batch during shutdown", "error", err, "batch_size", batch.Len())
-				} else {
-					savedCount += batch.Len()
-					slog.Info("Final batch saved during shutdown", "batch_size", batch.Len(), "total_saved", savedCount)
-				}
-			} else {
-				slog.Debug("Shutdown requested, no pending batch to flush")
-			}
-			slog.Info("Worker shutdown", "processed", count, "saved", savedCount)
+			flush("shutdown")
+			slog.Info("Worker shutdown", "processed", count, "saved", savedCount, "dropped", droppedCount)
 			return
 		}
 	}
-}
-
-func sendBatch(ctx context.Context, dbPool *db.Pool, batch *pgx.Batch) error {
-	if batch.Len() == 0 {
-		slog.Debug("sendBatch called with empty batch, skipping")
-		return nil
-	}
-
-	slog.Debug("Sending batch to database", "batch_size", batch.Len())
-	br := dbPool.SendBatch(ctx, batch)
-	defer br.Close()
-
-	rowsAffected := 0
-	errors := 0
-	for i := 0; i < batch.Len(); i++ {
-		tag, err := br.Exec()
-		if err != nil {
-			errors++
-			// Log first few errors in detail
-			if errors <= 3 {
-				slog.Error("Batch exec failed", "index", i, "error", err, "batch_size", batch.Len())
-			}
-			// Continue processing remaining items but track errors
-			continue
-		}
-		rowsAffected += int(tag.RowsAffected())
-	}
-
-	if errors > 0 {
-		slog.Error("Batch execution had errors", "errors", errors, "batch_size", batch.Len(), "rows_affected", rowsAffected)
-		return fmt.Errorf("batch execution failed: %d errors out of %d items", errors, batch.Len())
-	}
-
-	if rowsAffected > 0 {
-		slog.Info("Batch executed successfully", "rows_affected", rowsAffected, "batch_size", batch.Len())
-	} else {
-		slog.Warn("Batch executed but no rows affected", "batch_size", batch.Len(), "note", "This may indicate all rows already exist (ON CONFLICT)")
-	}
-
-	return nil
 }

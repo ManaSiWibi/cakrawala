@@ -3,6 +3,7 @@
 /grabber
 /resolver
 /scanner
+/migrate
 
 # GeoIP databases
 *.mmdb

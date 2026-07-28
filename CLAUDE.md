@@ -78,7 +78,7 @@ Key indexes: `hosts(ip_address)`, `hosts(asn)`, `services(software, port)`, `sub
 
 | Package | Purpose |
 |---------|---------|
-| `internal/db` | Thin pgxpool wrapper; `DATABASE_URL` from env; no explicit pool limits/timeouts |
+| `internal/db` | Thin pgxpool wrapper; `DATABASE_URL` from env; pool sized via `DB_MAX_CONNS`/`DB_MIN_CONNS` (default 50/2) |
 | `internal/domain` | Domain parser (302 LOC); second-level TLD support for 10+ country zones |
 | `internal/geoip` | MMDB enricher; MaxMind GeoIP2 + IPInfo format support |
 | `internal/models` | Plain DTO structs: `host`, `domain`, `service` |
@@ -118,8 +118,8 @@ Parses search syntax: `software:nginx port:443 country:US asn:15169 city:"New Yo
 ### API Notes
 - Routes: `/search`, `/host/:ip`, `/domains`, `/domains/:domain`, `/domains/:domain/subdomains`, `/health`
 - Separate `COUNT(*)` query for pagination; OFFSET-based pagination
-- `context.Background()` used (no request context); no middleware/timeouts
-- Detail endpoints can return unbounded result sets
+- `http.Server` has read/write/idle timeouts; each request gets a 10s-bounded context derived from `r.Context()`
+- Detail endpoints are bounded: `/host/:ip` caps services at 2000; `/domains/:domain(/subdomains)` accept `limit`/`offset` (default 1000, max 5000)
 
 ## Environment Variables
 

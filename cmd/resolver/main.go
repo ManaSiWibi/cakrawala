@@ -691,11 +691,20 @@ func saveUnresolvedDomain(ctx context.Context, dbPool *db.Pool, domainName strin
 	// This reduces network round trips from 2 to 1
 	// IMPORTANT: Only set resolved = FALSE if the subdomain has no DNS records
 	// If it has DNS records from a previous successful resolution, keep resolved = TRUE
+	//
+	// existing_subdomain reads last_seen as it stood BEFORE this statement's own upsert
+	// touches it (a plain read in a CTE sees the snapshot from the start of the
+	// statement, not writes made by sibling CTEs). Reading it from the RETURNING
+	// clause of the upsert itself - as this used to do - would always yield NOW(),
+	// making the skipDays check below a permanent no-op that skips every domain.
 	var subdomainID int64
-	var lastSeen time.Time
+	var lastSeen *time.Time
 	var hasDNSRecords bool
 	err = tx.QueryRow(ctx,
-		`WITH base_domain AS (
+		`WITH existing_subdomain AS (
+			SELECT last_seen FROM subdomains WHERE full_domain_name = $4
+		),
+		base_domain AS (
 			INSERT INTO base_domains (domain_name, tld, last_seen)
 			VALUES ($1, $2, NOW())
 			ON CONFLICT (domain_name) DO UPDATE SET last_seen = NOW()
@@ -706,11 +715,12 @@ func saveUnresolvedDomain(ctx context.Context, dbPool *db.Pool, domainName strin
 			SELECT base_domain_id, $3, $4, NOW(), FALSE
 			FROM base_domain
 			ON CONFLICT (full_domain_name) DO UPDATE SET last_seen = NOW()
-			RETURNING subdomain_id, last_seen
+			RETURNING subdomain_id
 		)
-		SELECT subdomain_id, last_seen,
-			EXISTS (SELECT 1 FROM dns_records dr WHERE dr.subdomain_id = subdomain_insert.subdomain_id) as has_dns_records
-		FROM subdomain_insert`,
+		SELECT si.subdomain_id, es.last_seen,
+			EXISTS (SELECT 1 FROM dns_records dr WHERE dr.subdomain_id = si.subdomain_id) as has_dns_records
+		FROM subdomain_insert si
+		LEFT JOIN existing_subdomain es ON true`,
 		parsed.BaseDomain, parsed.TLD, parsed.Subdomain, parsed.FullDomain).Scan(&subdomainID, &lastSeen, &hasDNSRecords)
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert base domain and subdomain: %w", err)
@@ -728,8 +738,8 @@ func saveUnresolvedDomain(ctx context.Context, dbPool *db.Pool, domainName strin
 	}
 
 	// Check if domain was recently processed (skipDays optimization)
-	if skipDays > 0 && !lastSeen.IsZero() {
-		daysSinceLastSeen := time.Since(lastSeen).Hours() / 24
+	if skipDays > 0 && lastSeen != nil {
+		daysSinceLastSeen := time.Since(*lastSeen).Hours() / 24
 		if daysSinceLastSeen < float64(skipDays) {
 			// Domain was recently processed, skip but still update timestamp
 			if err := tx.Commit(ctx); err != nil {
@@ -765,28 +775,40 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 
 	// OPTIMIZATION: Combine base_domain and subdomain operations into a single query using CTE
 	// This reduces network round trips from 2 to 1
+	//
+	// existing_subdomain reads last_seen as it stood BEFORE this statement's own upsert
+	// touches it - see the comment in saveUnresolvedDomain for why reading it back from
+	// the upsert's own RETURNING would always yield NOW() and make skipDays a no-op.
 	var subdomainID int64
-	var lastSeen time.Time
+	var lastSeen *time.Time
 	err = tx.QueryRow(ctx,
-		`WITH base_domain AS (
+		`WITH existing_subdomain AS (
+			SELECT last_seen FROM subdomains WHERE full_domain_name = $4
+		),
+		base_domain AS (
 			INSERT INTO base_domains (domain_name, tld, last_seen)
 			VALUES ($1, $2, NOW())
 			ON CONFLICT (domain_name) DO UPDATE SET last_seen = NOW()
 			RETURNING base_domain_id
+		),
+		subdomain_insert AS (
+			INSERT INTO subdomains (base_domain_id, subdomain_name, full_domain_name, last_seen, resolved)
+			SELECT base_domain_id, $3, $4, NOW(), TRUE
+			FROM base_domain
+			ON CONFLICT (full_domain_name) DO UPDATE SET last_seen = NOW(), resolved = TRUE
+			RETURNING subdomain_id
 		)
-		INSERT INTO subdomains (base_domain_id, subdomain_name, full_domain_name, last_seen, resolved)
-		SELECT base_domain_id, $3, $4, NOW(), TRUE
-		FROM base_domain
-		ON CONFLICT (full_domain_name) DO UPDATE SET last_seen = NOW(), resolved = TRUE
-		RETURNING subdomain_id, last_seen`,
+		SELECT si.subdomain_id, es.last_seen
+		FROM subdomain_insert si
+		LEFT JOIN existing_subdomain es ON true`,
 		parsed.BaseDomain, parsed.TLD, parsed.Subdomain, parsed.FullDomain).Scan(&subdomainID, &lastSeen)
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert base domain and subdomain: %w", err)
 	}
 
 	// OPTIMIZATION 3: Skip processing if domain was recently processed
-	if skipDays > 0 && !lastSeen.IsZero() {
-		daysSinceLastSeen := time.Since(lastSeen).Hours() / 24
+	if skipDays > 0 && lastSeen != nil {
+		daysSinceLastSeen := time.Since(*lastSeen).Hours() / 24
 		if daysSinceLastSeen < float64(skipDays) {
 			// Domain was recently processed, skip but still update timestamp
 			if err := tx.Commit(ctx); err != nil {
@@ -858,27 +880,41 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 				geoData = &geoip.GeoData{}
 			}
 
+			// organization is an ASN-level attribute, not a per-host one - upsert
+			// it into asns first so the hosts.asn FK has something to point at.
+			if geoData.ASN != 0 {
+				if _, err = tx.Exec(ctx,
+					`INSERT INTO asns (asn, organization, last_seen)
+					 VALUES ($1, $2, NOW())
+					 ON CONFLICT (asn) DO UPDATE SET
+						organization = COALESCE(EXCLUDED.organization, asns.organization),
+						last_seen = NOW()`,
+					int64(geoData.ASN),
+					nullString(geoData.Organization),
+				); err != nil {
+					return fmt.Errorf("failed to upsert asn: %w", err)
+				}
+			}
+
 			// Insert or update host (now serialized by advisory lock)
 			var hostID int64
 			var firstSeen time.Time
 			var isNewHost bool
 			err = tx.QueryRow(ctx,
-				`INSERT INTO hosts (ip_address, country_code, city, continent_code, asn, organization, last_seen)
-				 VALUES ($1, $2, $3, $4, $5, $6, NOW())
-				 ON CONFLICT (ip_address) DO UPDATE SET 
+				`INSERT INTO hosts (ip_address, country_code, city, continent_code, asn, last_seen)
+				 VALUES ($1, $2, $3, $4, $5, NOW())
+				 ON CONFLICT (ip_address) DO UPDATE SET
 					last_seen = NOW(),
 					country_code = COALESCE(EXCLUDED.country_code, hosts.country_code),
 					city = COALESCE(EXCLUDED.city, hosts.city),
 					continent_code = COALESCE(EXCLUDED.continent_code, hosts.continent_code),
-					asn = COALESCE(EXCLUDED.asn, hosts.asn),
-					organization = COALESCE(EXCLUDED.organization, hosts.organization)
+					asn = COALESCE(EXCLUDED.asn, hosts.asn)
 				 RETURNING host_id, first_seen`,
 				addrLock.addr.String(), // Use netip.Addr.String() - more efficient
 				nullString(geoData.CountryCode),
 				nullString(geoData.City),
 				nullString(geoData.ContinentCode),
 				nullInt64(int64(geoData.ASN)),
-				nullString(geoData.Organization),
 			).Scan(&hostID, &firstSeen)
 			if err != nil {
 				return fmt.Errorf("failed to insert host: %w", err)
@@ -1026,7 +1062,7 @@ func processDomainWithRetry(ctx context.Context, dbPool *db.Pool, enricher *geoi
 
 		query := fmt.Sprintf(`INSERT INTO dns_records (subdomain_id, host_id, record_type, last_resolved, record_target, record_priority, txt_value)
 		 VALUES %s
-		 ON CONFLICT (subdomain_id, record_type, record_target, host_id, record_priority, txt_value)
+		 ON CONFLICT (subdomain_id, record_type, COALESCE(record_target, ''), COALESCE(host_id, -1), COALESCE(record_priority, -1), COALESCE(txt_value, ''))
 		 DO UPDATE SET last_resolved = NOW(),
 		              record_priority = EXCLUDED.record_priority,
 		              txt_value = EXCLUDED.txt_value`,

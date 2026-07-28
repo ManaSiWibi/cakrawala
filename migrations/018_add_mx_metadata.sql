@@ -20,5 +20,4 @@ ALTER TABLE dns_records
 ALTER TABLE dns_records
     DROP CONSTRAINT IF EXISTS uq_dns_records_unique;
 
-ALTER TABLE dns_records
-    ADD CONSTRAINT uq_dns_records_unique UNIQUE (subdomain_id, record_type, record_target, host_id, record_priority, txt_value);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dns_records_unique ON dns_records (subdomain_id, record_type, record_target, host_id, record_priority, txt_value);

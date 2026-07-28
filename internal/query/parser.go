@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -14,6 +15,7 @@ type Query struct {
 	ASN        int64
 	City       string
 	Version    string
+	CIDR       string
 	Conditions []Condition
 }
 
@@ -104,11 +106,28 @@ func Parse(queryStr string) (*Query, error) {
 			}
 		case "country":
 			cond.Op = "eq"
-			// Country codes should be uppercase
+			// Country codes should be uppercase; country_code is stored uppercase and
+			// compared with "=", so cond.Value must also be uppercased or lowercase
+			// input (e.g. "country:us") would never match any row.
 			value = strings.ToUpper(value)
+			cond.Value = value
 			if len(value) == 2 {
 				q.Country = value
 			}
+		case "cidr":
+			// Accept a bare IP (treated as a /32 or /128) or an explicit CIDR range.
+			prefix, err := netip.ParsePrefix(value)
+			if err != nil {
+				addr, addrErr := netip.ParseAddr(value)
+				if addrErr != nil {
+					// Invalid CIDR/IP, skip
+					continue
+				}
+				prefix = netip.PrefixFrom(addr, addr.BitLen())
+			}
+			cond.Op = "eq"
+			cond.Value = prefix.String()
+			q.CIDR = prefix.String()
 		default:
 			// Unknown field, skip
 			continue
@@ -120,7 +139,9 @@ func Parse(queryStr string) (*Query, error) {
 	return q, nil
 }
 
-// tokenize splits a query string into tokens, preserving quoted strings
+// tokenize splits a query string into tokens on unquoted whitespace, preserving
+// quoted strings (including a leading "field:" prefix immediately followed by a
+// quote, e.g. city:"New York") as a single token.
 func tokenize(query string) []string {
 	var tokens []string
 	var current strings.Builder
@@ -130,34 +151,27 @@ func tokenize(query string) []string {
 	for i := 0; i < len(query); i++ {
 		char := query[i]
 
-		if char == '"' || char == '\'' {
-			if !inQuotes {
-				inQuotes = true
-				quoteChar = char
-				if current.Len() > 0 {
-					tokens = append(tokens, current.String())
-					current.Reset()
-				}
-			} else if char == quoteChar {
-				inQuotes = false
-				quoteChar = 0
-				if current.Len() > 0 {
-					tokens = append(tokens, current.String())
-					current.Reset()
-				}
-			} else {
-				current.WriteByte(char)
+		switch {
+		case (char == '"' || char == '\'') && !inQuotes:
+			// Enter quoted mode. The quote character itself is not part of the
+			// value, and does not end whatever token is already being built -
+			// this is what lets `field:"quoted value"` stay as one token.
+			inQuotes = true
+			quoteChar = char
+		case inQuotes && char == quoteChar:
+			// Exit quoted mode. Also not part of the value.
+			inQuotes = false
+			quoteChar = 0
+		case inQuotes:
+			// Inside quotes, everything is literal: spaces and any other quote
+			// character (e.g. an apostrophe inside a double-quoted value).
+			current.WriteByte(char)
+		case char == ' ' || char == '\t':
+			if current.Len() > 0 {
+				tokens = append(tokens, current.String())
+				current.Reset()
 			}
-		} else if char == ' ' || char == '\t' {
-			if !inQuotes {
-				if current.Len() > 0 {
-					tokens = append(tokens, current.String())
-					current.Reset()
-				}
-			} else {
-				current.WriteByte(char)
-			}
-		} else {
+		default:
 			current.WriteByte(char)
 		}
 	}
@@ -204,6 +218,10 @@ func (q *Query) BuildSQL() (string, []interface{}) {
 		case "city":
 			conditions = append(conditions, fmt.Sprintf("h.city ILIKE $%d", paramIndex))
 			params = append(params, "%"+cond.Value+"%")
+			paramIndex++
+		case "cidr":
+			conditions = append(conditions, fmt.Sprintf("h.ip_address <<= $%d::cidr", paramIndex))
+			params = append(params, cond.Value)
 			paramIndex++
 		}
 	}

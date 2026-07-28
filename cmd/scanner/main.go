@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -765,7 +766,7 @@ func main() {
 
 func getTargets(ctx context.Context, dbPool *db.Pool, days int, hostIDFilter []int64, rescan bool, ports string, tld string) (map[string]int64, error) {
 	// Build query with filters
-	query := `SELECT h.host_id, h.ip_address 
+	query := `SELECT h.host_id, host(h.ip_address)
 		 FROM hosts h
 		 WHERE h.last_seen > (NOW() - $1::interval)`
 
@@ -920,14 +921,7 @@ func parsePorts(portsStr string) ([]int, error) {
 	for p := range portSet {
 		ports = append(ports, p)
 	}
-	// Sort for consistent output
-	for i := 0; i < len(ports)-1; i++ {
-		for j := i + 1; j < len(ports); j++ {
-			if ports[i] > ports[j] {
-				ports[i], ports[j] = ports[j], ports[i]
-			}
-		}
-	}
+	sort.Ints(ports)
 
 	return ports, nil
 }
