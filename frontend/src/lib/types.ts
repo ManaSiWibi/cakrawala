@@ -80,6 +80,42 @@ export interface ResolverProviders {
   rows: ResolverProviderRow[];
 }
 
+export type DependencyRole = 'hosting' | 'dns' | 'mail';
+
+export interface CountryDependencyRole {
+  role: DependencyRole;
+  domains: number;
+  /** Every located server is in the country. */
+  domestic: number;
+  /** Servers both inside and outside the country. */
+  mixed: number;
+  /** Every located server is outside the country. */
+  foreign: number;
+}
+
+export interface CountryDependencyEdge {
+  role: DependencyRole;
+  asn: number;
+  organization: string;
+  as_domain: string;
+  /** Country code of the server IPs, empty when unknown. */
+  location: string;
+  domains: number;
+}
+
+export interface CountryDependency {
+  country: string;
+  tlds: string[];
+  domains: number;
+  roles: CountryDependencyRole[];
+  edges: CountryDependencyEdge[];
+}
+
+export interface CountryDependencies {
+  window_days: number;
+  countries: CountryDependency[];
+}
+
 export interface Stats {
   total_services: number;
   total_hosts: number;

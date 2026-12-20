@@ -108,8 +108,10 @@ func main() {
 	mux.Handle("/stats", data(handleStats(dbPool)))
 	resolverCoverage := handleResolverCoverage(dbPool)
 	resolverProviders := handleResolverProviders(dbPool)
+	countryDependencies := handleCountryDependencies(dbPool)
 	mux.Handle("/resolver-coverage", data(resolverCoverage.ServeHTTP))
 	mux.Handle("/resolver-providers", data(resolverProviders.ServeHTTP))
+	mux.Handle("/country-dependencies", data(countryDependencies.ServeHTTP))
 	mux.Handle("/host/", data(handleHost(dbPool)))
 	mux.Handle("/domains", data(handleDomains(dbPool)))
 	mux.Handle("/domains/", data(handleDomainDetail(dbPool)))
@@ -154,7 +156,7 @@ func main() {
 
 	warmCtx, stopWarm := context.WithCancel(context.Background())
 	defer stopWarm()
-	go warmCaches(warmCtx, resolverCoverage, resolverProviders)
+	go warmCaches(warmCtx, resolverCoverage, resolverProviders, countryDependencies)
 
 	shutdownSignals := make(chan os.Signal, 1)
 	signal.Notify(shutdownSignals, os.Interrupt, syscall.SIGTERM)

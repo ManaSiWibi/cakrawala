@@ -1,5 +1,10 @@
 import type {
   CountItem,
+  CountryDependencies,
+  CountryDependency,
+  CountryDependencyEdge,
+  CountryDependencyRole,
+  DependencyRole,
   ResolverCoverage,
   ResolverCoverageRow,
   ResolverProviderCountry,
@@ -118,6 +123,48 @@ export async function fetchResolverProviders(token: string, signal: AbortSignal)
     signal,
   );
   return { window_days: count(body.window_days) || 30, rows: providers(body.rows) };
+}
+
+const roles: Record<DependencyRole, true> = { hosting: true, dns: true, mail: true };
+const isRole = (value: unknown): value is DependencyRole => typeof value === 'string' && Object.hasOwn(roles, value);
+const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+const records = (value: unknown): Record<string, unknown>[] =>
+  Array.isArray(value) ? value.filter((row): row is Record<string, unknown> => row !== null && typeof row === 'object') : [];
+
+export async function fetchCountryDependencies(token: string, signal: AbortSignal): Promise<CountryDependencies> {
+  const body = await getJSON<{ window_days?: unknown; countries?: unknown }>(
+    '/country-dependencies',
+    new URLSearchParams(),
+    token,
+    signal,
+  );
+  const countries: CountryDependency[] = records(body.countries)
+    .filter((c) => text(c.country) !== '')
+    .map((c) => ({
+      country: text(c.country),
+      tlds: Array.isArray(c.tlds) ? c.tlds.filter((t): t is string => typeof t === 'string') : [],
+      domains: count(c.domains),
+      roles: records(c.roles)
+        .filter((r) => isRole(r.role))
+        .map((r): CountryDependencyRole => ({
+          role: r.role as DependencyRole,
+          domains: count(r.domains),
+          domestic: count(r.domestic),
+          mixed: count(r.mixed),
+          foreign: count(r.foreign),
+        })),
+      edges: records(c.edges)
+        .filter((e) => isRole(e.role))
+        .map((e): CountryDependencyEdge => ({
+          role: e.role as DependencyRole,
+          asn: count(e.asn),
+          organization: text(e.organization),
+          as_domain: text(e.as_domain),
+          location: text(e.location),
+          domains: count(e.domains),
+        })),
+    }));
+  return { window_days: count(body.window_days) || 30, countries };
 }
 
 export async function fetchStats(q: string, token: string, signal: AbortSignal): Promise<Stats> {

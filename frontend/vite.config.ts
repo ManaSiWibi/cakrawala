@@ -10,6 +10,7 @@ export default defineConfig({
       '/stats': 'http://127.0.0.1:8080',
       '/resolver-coverage': 'http://127.0.0.1:8080',
       '/resolver-providers': 'http://127.0.0.1:8080',
+      '/country-dependencies': 'http://127.0.0.1:8080',
       '/host': 'http://127.0.0.1:8080',
       '/domains': 'http://127.0.0.1:8080',
       '/health': 'http://127.0.0.1:8080',

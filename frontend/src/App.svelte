@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import ChartCard from './lib/ChartCard.svelte';
   import AdminPanel from './lib/AdminPanel.svelte';
+  import DependenciesPanel from './lib/DependenciesPanel.svelte';
+  import { countryLabel, numberFormat, percent } from './lib/format';
   import { fetchResolverCoverage, fetchResolverProviders, fetchSearch, fetchStats, ApiError } from './lib/api';
   import { buildQuery, emptyFilters, filterFields, FilterError, type Filters } from './lib/query';
   import {
@@ -34,35 +36,22 @@
     { field: 'last_seen', label: 'Last seen' },
   ];
 
-  const regionNames = new Intl.DisplayNames(undefined, { type: 'region' });
-  // DisplayNames throws on malformed codes and echoes unknown ones; fall back to the bare code either way.
-  function countryLabel(code: string | undefined): string {
-    if (!code) return '—';
-    try {
-      const name = regionNames.of(code.trim().toUpperCase());
-      return name && name !== code.trim().toUpperCase() ? `${name} (${code})` : code;
-    } catch {
-      return code;
-    }
-  }
-
-  const numberFormat = new Intl.NumberFormat();
   const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-  const percentFormat = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
-
-  const percent = (part: number, whole: number) => (whole > 0 ? percentFormat.format(Math.min(part / whole, 1)) : '—');
 
   let filters = $state<Filters>({ ...emptyFilters });
   let filterError = $state('');
   let token = $state(sessionStorage.getItem(TOKEN_KEY) ?? '');
   let needsToken = $state(false);
+  // Bumped when a token is saved, so token-dependent pages remount and reload instead of reacting to every keystroke.
+  let tokenVersion = $state(0);
 
   // Hash routing keeps pages server-agnostic: the Go handler only ever serves index.html.
-  type Route = 'explorer' | 'dns' | 'admin';
-  const ROUTES: Record<string, Route> = { '#/dns': 'dns', '#/admin': 'admin' };
+  type Route = 'explorer' | 'dns' | 'dependencies' | 'admin';
+  const ROUTES: Record<string, Route> = { '#/dns': 'dns', '#/dependencies': 'dependencies', '#/admin': 'admin' };
   const TITLES: Record<Route, string> = {
     explorer: 'Cakrawala — Service intelligence',
     dns: 'DNS coverage — Cakrawala',
+    dependencies: 'Country DPI dependencies — Cakrawala',
     admin: 'Scan administration — Cakrawala',
   };
   let route = $state<Route>(ROUTES[location.hash] ?? 'explorer');
@@ -238,6 +227,7 @@
     if (token) sessionStorage.setItem(TOKEN_KEY, token);
     else sessionStorage.removeItem(TOKEN_KEY);
     needsToken = false;
+    tokenVersion++;
     if (route === 'dns') {
       void loadCoverage();
       void loadProviders();
@@ -371,6 +361,7 @@
     <nav class="pages" aria-label="Pages">
       <a href="#/" aria-current={route === 'explorer' ? 'page' : undefined}>Explorer</a>
       <a href="#/dns" aria-current={route === 'dns' ? 'page' : undefined}>DNS coverage</a>
+      <a href="#/dependencies" aria-current={route === 'dependencies' ? 'page' : undefined}>Country DPI dependencies</a>
       <a href="#/admin" aria-current={route === 'admin' ? 'page' : undefined}>Administration</a>
     </nav>
     {#if needsToken || token}
@@ -386,6 +377,12 @@
 <main class="wrap" id="main" tabindex="-1" bind:this={mainEl}>
   {#if route === 'admin'}
   <AdminPanel />
+  {/if}
+
+  {#if route === 'dependencies'}
+  {#key tokenVersion}
+    <DependenciesPanel {token} onunauthorized={() => (needsToken = true)} />
+  {/key}
   {/if}
 
   {#if route === 'explorer'}
