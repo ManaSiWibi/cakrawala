@@ -1,4 +1,6 @@
-FROM oven/bun:canary AS webbuild
+# Bun 1.5.0 (stable), pinned by digest so builds are reproducible. Refresh with:
+#   docker pull oven/bun:1.5 && docker image inspect oven/bun:1.5 --format '{{index .RepoDigests 0}}'
+FROM oven/bun:1.5@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS webbuild
 RUN apt-get update \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
@@ -7,6 +9,8 @@ COPY frontend/package.json frontend/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY frontend/ ./
 RUN bun run check && bun run build
+# AOT guard: components must be compiled at build time; fail if the Svelte compiler leaked into the bundle.
+RUN ! grep -rlE 'svelte/compiler|compileModule' /src/internal/webui/dist/assets
 
 FROM golang:1.28rc1-alpine AS build
 WORKDIR /src

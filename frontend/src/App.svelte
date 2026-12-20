@@ -58,7 +58,15 @@
   let needsToken = $state(false);
 
   // Hash routing keeps pages server-agnostic: the Go handler only ever serves index.html.
-  let route = $state<'explorer' | 'dns'>(location.hash === '#/dns' ? 'dns' : 'explorer');
+  type Route = 'explorer' | 'dns' | 'admin';
+  const ROUTES: Record<string, Route> = { '#/dns': 'dns', '#/admin': 'admin' };
+  const TITLES: Record<Route, string> = {
+    explorer: 'Cakrawala — Service intelligence',
+    dns: 'DNS coverage — Cakrawala',
+    admin: 'Scan administration — Cakrawala',
+  };
+  let route = $state<Route>(ROUTES[location.hash] ?? 'explorer');
+  let mainEl = $state<HTMLElement>();
 
   // Applied state: what the displayed results and charts correspond to.
   let activeQuery = $state('');
@@ -219,7 +227,7 @@
     if (route === 'dns') {
       if (!coverage && !coverageLoading) void loadCoverage();
       if (!providers && !providersLoading) void loadProviders();
-    } else if (!search && !stats && !searchLoading && !statsLoading) {
+    } else if (route === 'explorer' && !search && !stats && !searchLoading && !statsLoading) {
       runAll();
     }
   }
@@ -233,7 +241,7 @@
     if (route === 'dns') {
       void loadCoverage();
       void loadProviders();
-    } else {
+    } else if (route === 'explorer') {
       runAll();
     }
   }
@@ -249,7 +257,7 @@
   });
 
   $effect(() => {
-    document.title = route === 'dns' ? 'DNS coverage — Cakrawala' : 'Cakrawala — Service intelligence';
+    document.title = TITLES[route];
   });
 
   const rows = $derived(search?.results ?? []);
@@ -338,10 +346,21 @@
 
 <svelte:window
   onhashchange={() => {
-    route = location.hash === '#/dns' ? 'dns' : 'explorer';
+    route = ROUTES[location.hash] ?? 'explorer';
     enterRoute();
+    scrollTo(0, 0);
+    mainEl?.focus({ preventScroll: true });
   }}
 />
+
+<a
+  class="skip"
+  href="#main"
+  onclick={(event) => {
+    event.preventDefault();
+    mainEl?.focus();
+  }}>Skip to content</a
+>
 
 <header class="top">
   <div class="wrap bar">
@@ -352,6 +371,7 @@
     <nav class="pages" aria-label="Pages">
       <a href="#/" aria-current={route === 'explorer' ? 'page' : undefined}>Explorer</a>
       <a href="#/dns" aria-current={route === 'dns' ? 'page' : undefined}>DNS coverage</a>
+      <a href="#/admin" aria-current={route === 'admin' ? 'page' : undefined}>Administration</a>
     </nav>
     {#if needsToken || token}
       <form class="token" onsubmit={saveToken}>
@@ -363,10 +383,12 @@
   </div>
 </header>
 
-<main class="wrap">
-  {#if route === 'explorer'}
+<main class="wrap" id="main" tabindex="-1" bind:this={mainEl}>
+  {#if route === 'admin'}
   <AdminPanel />
+  {/if}
 
+  {#if route === 'explorer'}
   <section aria-labelledby="filters-heading" class="panel">
     <h2 id="filters-heading">Filters</h2>
     <form onsubmit={submit} novalidate>
@@ -687,8 +709,29 @@
   }
   main {
     display: grid;
+    /* minmax(0, 1fr): without it the column grows to the widest table and the page scrolls sideways. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 1.25rem;
     padding-block: 1.25rem 3rem;
+  }
+  main:focus {
+    outline: none;
+  }
+  .skip {
+    position: absolute;
+    left: 0.75rem;
+    top: -4rem;
+    z-index: 10;
+    padding: 0.5rem 0.9rem;
+    border-radius: 8px;
+    background: #fff;
+    color: var(--accent-strong);
+    font-weight: 600;
+    text-decoration: none;
+    box-shadow: var(--shadow);
+  }
+  .skip:focus {
+    top: 0.75rem;
   }
   .top {
     background: linear-gradient(120deg, #0f172a, #1e3a8a);
@@ -709,7 +752,9 @@
   }
   .pages {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.25rem;
+    min-width: 0;
   }
   .pages a {
     padding: 0.4rem 0.85rem;
@@ -1018,6 +1063,12 @@
   }
 
   @media (max-width: 760px) {
+    .pages {
+      width: 100%;
+    }
+    .pages a {
+      padding: 0.5rem 0.7rem;
+    }
     .token {
       width: 100%;
     }

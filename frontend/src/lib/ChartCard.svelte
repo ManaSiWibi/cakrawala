@@ -145,7 +145,7 @@
 <figure class="card">
   <figcaption>{title}</figcaption>
   <div class="plot" role="img" aria-label={summary} aria-busy={loading}>
-    <canvas bind:this={canvas} class:hidden={items.length === 0}></canvas>
+    <canvas bind:this={canvas} class:hidden={items.length === 0} aria-hidden="true"></canvas>
     {#if loading && items.length === 0}
       <p class="note">Loading…</p>
     {:else if items.length === 0}

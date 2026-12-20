@@ -106,8 +106,10 @@ func main() {
 	data := func(h http.HandlerFunc) http.Handler { return dataMiddleware(h, cfg, limiter, concurrency) }
 	mux.Handle("/search", data(handleSearch(dbPool)))
 	mux.Handle("/stats", data(handleStats(dbPool)))
-	mux.Handle("/resolver-coverage", data(handleResolverCoverage(dbPool)))
-	mux.Handle("/resolver-providers", data(handleResolverProviders(dbPool)))
+	resolverCoverage := handleResolverCoverage(dbPool)
+	resolverProviders := handleResolverProviders(dbPool)
+	mux.Handle("/resolver-coverage", data(resolverCoverage.ServeHTTP))
+	mux.Handle("/resolver-providers", data(resolverProviders.ServeHTTP))
 	mux.Handle("/host/", data(handleHost(dbPool)))
 	mux.Handle("/domains", data(handleDomains(dbPool)))
 	mux.Handle("/domains/", data(handleDomainDetail(dbPool)))
@@ -149,6 +151,10 @@ func main() {
 			serveErrors <- server.Serve(listener)
 		}(listener)
 	}
+
+	warmCtx, stopWarm := context.WithCancel(context.Background())
+	defer stopWarm()
+	go warmCaches(warmCtx, resolverCoverage, resolverProviders)
 
 	shutdownSignals := make(chan os.Signal, 1)
 	signal.Notify(shutdownSignals, os.Interrupt, syscall.SIGTERM)
@@ -521,15 +527,8 @@ type resolverProvidersResponse struct {
 	Rows       []resolverProviderRow `json:"rows"`
 }
 
-func handleResolverProviders(dbPool *db.Pool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		ctx, cancel := requestContext(r)
-		defer cancel()
-
+func handleResolverProviders(dbPool *db.Pool) *cachedEndpoint {
+	return cachedJSON("resolver providers", resolverCacheTTL, func(ctx context.Context) (any, error) {
 		const providersSQL = `WITH rec AS MATERIALIZED (
 				SELECT b.tld,
 					COALESCE(NULLIF(a.as_domain, ''), NULLIF(a.organization, ''), 'AS' || a.asn) AS provider,
@@ -572,9 +571,7 @@ func handleResolverProviders(dbPool *db.Pool) http.HandlerFunc {
 			ORDER BY k.tld, k.rn`
 		rows, err := dbPool.Query(ctx, providersSQL, resolverProvidersPerTLD, resolverProviderCountriesPerRow)
 		if err != nil {
-			slog.Error("resolver providers query failed")
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
+			return nil, err
 		}
 		defer rows.Close()
 
@@ -582,19 +579,15 @@ func handleResolverProviders(dbPool *db.Pool) http.HandlerFunc {
 		for rows.Next() {
 			var row resolverProviderRow
 			if err := rows.Scan(&row.TLD, &row.Provider, &row.Organization, &row.ASNs, &row.Countries, &row.Hosting, &row.DNS, &row.Mail); err != nil {
-				slog.Error("resolver providers row scan failed")
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-				return
+				return nil, err
 			}
 			response.Rows = append(response.Rows, row)
 		}
 		if err := rows.Err(); err != nil {
-			slog.Error("resolver providers rows failed")
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
+			return nil, err
 		}
-		writeJSON(w, response)
-	}
+		return response, nil
+	})
 }
 
 func resolverCountryCode(tld string) string {
@@ -619,15 +612,8 @@ func resolverCountryCode(tld string) string {
 	return strings.ToUpper(country)
 }
 
-func handleResolverCoverage(dbPool *db.Pool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		ctx, cancel := requestContext(r)
-		defer cancel()
-
+func handleResolverCoverage(dbPool *db.Pool) *cachedEndpoint {
+	return cachedJSON("resolver coverage", resolverCacheTTL, func(ctx context.Context) (any, error) {
 		const coverageSQL = `WITH recent AS MATERIALIZED (
 				SELECT s.subdomain_id, b.tld, s.last_resolution_success
 				FROM subdomains s
@@ -662,9 +648,7 @@ func handleResolverCoverage(dbPool *db.Pool) http.HandlerFunc {
 			LIMIT 100`
 		rows, err := dbPool.Query(ctx, coverageSQL)
 		if err != nil {
-			slog.Error("resolver coverage query failed")
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
+			return nil, err
 		}
 		defer rows.Close()
 
@@ -672,20 +656,16 @@ func handleResolverCoverage(dbPool *db.Pool) http.HandlerFunc {
 		for rows.Next() {
 			var row resolverCoverageRow
 			if err := rows.Scan(&row.TLD, &row.Checked, &row.Resolved, &row.A, &row.AAAA, &row.MX, &row.NS, &row.TXT, &row.CNAME); err != nil {
-				slog.Error("resolver coverage row scan failed")
-				http.Error(w, "Internal server error", http.StatusInternalServerError)
-				return
+				return nil, err
 			}
 			row.Country = resolverCountryCode(row.TLD)
 			response.Rows = append(response.Rows, row)
 		}
 		if err := rows.Err(); err != nil {
-			slog.Error("resolver coverage rows failed")
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
+			return nil, err
 		}
-		writeJSON(w, response)
-	}
+		return response, nil
+	})
 }
 
 func handleStats(dbPool *db.Pool) http.HandlerFunc {
