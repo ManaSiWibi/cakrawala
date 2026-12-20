@@ -8,6 +8,11 @@
 # GeoIP databases
 *.mmdb
 
+# Generated frontend assets
+/internal/webui/dist/
+/frontend/node_modules/
+/frontend/dist/
+
 # Large data files
 domain2multi-*.txt
 goid-domain.txt

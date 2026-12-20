@@ -1,0 +1,36 @@
+name: cakrawala-app
+services:
+  migrate:
+    build: .
+    image: cakrawala-api:local
+    entrypoint: ["/usr/local/bin/migrate"]
+    env_file: .env
+    network_mode: host
+    restart: "no"
+
+  api:
+    build: .
+    image: cakrawala-api:local
+    env_file: .env
+    environment:
+      API_BIND_ADDRS: ${API_BIND_ADDRS:-127.0.0.1:8080,100.112.31.127:8080}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      ADMIN_JOB_BIN_DIR: /usr/local/libexec/cakrawala
+      ADMIN_JOB_DOMAINS_FILE: /app/domains.txt
+      ADMIN_JOB_WORK_DIR: /tmp
+      IPINFO_DB: /app/ipinfo_lite.mmdb
+      ZGRAB2_PATH: /usr/local/libexec/cakrawala/zgrab2
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./domains.txt:/app/domains.txt:ro
+      - ./ipinfo_lite.mmdb:/app/ipinfo_lite.mmdb:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -3,7 +3,7 @@
 -- Optional parameter: tld (e.g., 'go.id') to filter results
 -- Performance approach:
 -- - Pre-scope subdomains under each base domain
--- - Join once to A-record hosts and web services; aggregate with bool_or
+-- - Join once to active A-record hosts and web services; aggregate with bool_or
 
 WITH subdomains_scoped AS (
   SELECT
@@ -19,12 +19,15 @@ WITH subdomains_scoped AS (
 a_hosts AS (
   SELECT dr.subdomain_id, dr.host_id
   FROM public.dns_records dr
-  WHERE dr.record_type = 'A' AND dr.host_id IS NOT NULL
+  WHERE dr.inactive_at IS NULL
+    AND dr.record_type IN ('A', 'AAAA')
+    AND dr.host_id IS NOT NULL
 ),
 web_services AS (
   SELECT sv.host_id, sv.metadata
-  FROM public.services sv
-  WHERE sv.protocol IN ('http', 'https')
+	FROM public.services sv
+	WHERE sv.protocol IN ('http', 'https')
+	  AND sv.inactive_at IS NULL
 ),
 joined AS (
   SELECT
@@ -64,5 +67,3 @@ SELECT
 FROM subdomain_rollup sr
 GROUP BY sr.tld, sr.base_domain
 ORDER BY "Domain Adopted" DESC, "Checked Subdomains" DESC, sr.base_domain;
-
-

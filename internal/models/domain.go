@@ -27,10 +27,16 @@ type Subdomain struct {
 type BaseDomainWithSubdomains struct {
 	BaseDomain BaseDomain  `json:"base_domain"`
 	Subdomains []Subdomain `json:"subdomains"`
+	Limit      int         `json:"limit"`
+	Offset     int         `json:"offset"`
+	HasMore    bool        `json:"has_more"`
 }
 
 // HostDetail represents a host with all its services
 type HostDetail struct {
 	Host     Host      `json:"host"`
 	Services []Service `json:"services"`
+	Limit    int       `json:"limit"`
+	Offset   int       `json:"offset"`
+	HasMore  bool      `json:"has_more"`
 }

@@ -41,6 +41,8 @@ func TestParseFields(t *testing.T) {
 		{"software", "software:nginx", "software", "like", "nginx", 0},
 		{"version", "version:1.18", "version", "like", "1.18", 0},
 		{"city", "city:Jakarta", "city", "like", "Jakarta", 0},
+		{"ccTLD", "cctld:ID", "cctld", "eq", "id", 0},
+		{"ccTLD leading dot", "cctld:.uk", "cctld", "eq", "uk", 0},
 		{"port", "port:443", "port", "eq", "443", 443},
 		{"asn", "asn:15169", "asn", "eq", "15169", 15169},
 	}
@@ -86,31 +88,18 @@ func TestParseCountryUppercased(t *testing.T) {
 	}
 }
 
-func TestParseInvalidNumericSkipped(t *testing.T) {
-	q, err := Parse("port:notanumber")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestParseInvalidNumeric(t *testing.T) {
+	if _, err := Parse("port:notanumber"); err == nil {
+		t.Fatal("expected invalid port error")
 	}
-	if q.HasConditions() {
-		t.Fatalf("expected invalid port to be skipped, got %+v", q.Conditions)
-	}
-
-	q, err = Parse("asn:notanumber")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if q.HasConditions() {
-		t.Fatalf("expected invalid asn to be skipped, got %+v", q.Conditions)
+	if _, err := Parse("asn:notanumber"); err == nil {
+		t.Fatal("expected invalid ASN error")
 	}
 }
 
-func TestParseUnknownFieldSkipped(t *testing.T) {
-	q, err := Parse("bogusfield:value")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if q.HasConditions() {
-		t.Fatalf("expected unknown field to be skipped, got %+v", q.Conditions)
+func TestParseUnknownFieldRejected(t *testing.T) {
+	if _, err := Parse("bogusfield:value"); err == nil {
+		t.Fatal("expected unknown field error")
 	}
 }
 
@@ -150,10 +139,19 @@ func TestTokenizeQuotedAndPlain(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		got := tokenize(tt.input)
+		got, err := tokenize(tt.input)
+		if err != nil {
+			t.Fatalf("tokenize(%q): %v", tt.input, err)
+		}
 		if !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("tokenize(%q) = %#v, want %#v", tt.input, got, tt.want)
 		}
+	}
+}
+
+func TestParseRejectsUnterminatedQuote(t *testing.T) {
+	if _, err := Parse(`city:"New York`); err == nil {
+		t.Fatal("expected unterminated quote error")
 	}
 }
 
@@ -211,6 +209,29 @@ func TestBuildSQLCityAndVersionUseILIKE(t *testing.T) {
 	wantParams := []interface{}{"%New York%", "%1.18%"}
 	if !reflect.DeepEqual(params, wantParams) {
 		t.Errorf("params = %#v, want %#v", params, wantParams)
+	}
+}
+
+func TestBuildSQLCCTLD(t *testing.T) {
+	q, err := Parse("cctld:id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	where, params := q.BuildSQL()
+	wantWhere := "EXISTS (SELECT 1 FROM dns_records dr JOIN subdomains sd ON sd.subdomain_id = dr.subdomain_id JOIN base_domains bd ON bd.base_domain_id = sd.base_domain_id WHERE dr.host_id = h.host_id AND dr.inactive_at IS NULL AND (bd.tld = $1 OR bd.tld LIKE '%.%' || $1))"
+	if where != wantWhere {
+		t.Fatalf("where = %q, want %q", where, wantWhere)
+	}
+	if !reflect.DeepEqual(params, []interface{}{"id"}) {
+		t.Fatalf("params = %#v, want []interface{}{[31m\"id\"[0m}", params)
+	}
+}
+
+func TestParseInvalidCCTLD(t *testing.T) {
+	for _, input := range []string{"cctld:com", "cctld:x", "cctld:1d", "cctld:*.id"} {
+		if _, err := Parse(input); err == nil {
+			t.Errorf("Parse(%q) expected an error", input)
+		}
 	}
 }
 

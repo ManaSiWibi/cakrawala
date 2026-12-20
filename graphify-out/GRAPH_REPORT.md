@@ -1,40 +1,53 @@
-# Graph Report - .  (2026-07-28)
+# Graph Report - .  (2026-08-30)
 
 ## Corpus Check
-- 50 files · ~100,502 words
-- Verdict: corpus is large enough that graph structure adds value.
+- cluster-only mode — file stats not available
 
 ## Summary
-- 162 nodes · 306 edges · 13 communities (10 shown, 3 thin omitted)
-- Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 15 edges (avg confidence: 0.8)
+- 280 nodes · 558 edges · 22 communities (17 shown, 5 thin omitted)
+- Extraction: 86% EXTRACTED · 14% INFERRED · 0% AMBIGUOUS · INFERRED: 77 edges (avg confidence: 0.8)
 - Token cost: 0 input · 0 output
 
+## Graph Freshness
+- Built from commit: `f97a6e59`
+- Run `git rev-parse HEAD` and compare to check if the graph is stale.
+- Run `graphify update .` after code changes (no API cost).
+
 ## Community Hubs (Navigation)
-- DNS Resolver
-- HTTP API Server
-- Port Scanner
-- Banner Grabber
-- Data Models
-- ZGrab2 Integration
-- GeoIP Enrichment
-- Search Query Parser
-- Project Documentation
-- Domain Parser
-- Setup Scripts
-- DB Reset Utility
-- Import Reference
+- main.go
+- Pool
+- main_test.go
+- main.go
+- Parse
+- ingestWorker
+- Enricher
+- main_test.go
+- main_test.go
+- runZGrab2BatchLib
+- parser_test.go
+- main.go
+- domain.go
+- envInt
+- CLAUDE.md
+- parser.go
+- service.go
+- migrate.sh script
+- Host
+- setup-env.sh
+- Batch
+- github.com/cakrawala
 
 ## God Nodes (most connected - your core abstractions)
-1. `Pool` - 30 edges
-2. `processProtocol()` - 15 edges
+1. `Pool` - 31 edges
+2. `Parse()` - 20 edges
 3. `worker()` - 15 edges
-4. `processDomainWithRetry()` - 13 edges
-5. `ingestWorker()` - 12 edges
-6. `statsCounter` - 12 edges
-7. `main()` - 11 edges
-8. `statsCounter` - 10 edges
-9. `processDomain()` - 9 edges
-10. `main()` - 9 edges
+4. `processProtocol()` - 13 edges
+5. `processDomainWithRetry()` - 13 edges
+6. `main()` - 12 edges
+7. `ingestWorker()` - 12 edges
+8. `statsCounter` - 12 edges
+9. `parsePorts()` - 11 edges
+10. `NewPool()` - 11 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `main()` --calls--> `Parse()`  [INFERRED]
@@ -45,73 +58,101 @@
   cmd/grabber/main.go → internal/db/pool.go
 - `main()` --calls--> `Parse()`  [INFERRED]
   cmd/grabber/main.go → internal/query/parser.go
-- `processProtocol()` --calls--> `ParseDomain()`  [INFERRED]
-  cmd/grabber/main.go → internal/domain/parser.go
+- `TestUpsertServiceReplacesOldProtocol()` --calls--> `NewPool()`  [INFERRED]
+  cmd/grabber/upsertservice_test.go → internal/db/pool.go
 
 ## Import Cycles
 - None detected.
 
-## Communities (13 total, 3 thin omitted)
+## Communities (22 total, 5 thin omitted)
 
-### Community 0 - "DNS Resolver"
+### Community 0 - "main.go"
 Cohesion: 0.14
-Nodes (23): Addr, createDNSResolver(), filterNewDomains(), Context, Mutex, statsCounter, Time, WaitGroup (+15 more)
+Nodes (22): Addr, createDNSResolver(), filterNewDomains(), filterRecentlyProcessed(), Context, Mutex, statsCounter, Time (+14 more)
 
-### Community 1 - "HTTP API Server"
-Cohesion: 0.15
-Nodes (15): BatchResults, handleDomainDetail(), handleDomains(), handleHealth(), handleHost(), handleSearch(), main(), Pool (+7 more)
+### Community 1 - "Pool"
+Cohesion: 0.13
+Nodes (19): BatchResults, CancelFunc, Context, handleDomainDetail(), handleDomains(), handleHealth(), handleHost(), handleSearch() (+11 more)
 
-### Community 2 - "Port Scanner"
+### Community 2 - "main_test.go"
+Cohesion: 0.17
+Nodes (26): extractBannerData(), extractHTMLTitle(), extractSoftwareFromBanner(), extractTLSInfo(), getDefaultPort(), getProtocolsToScan(), T, TestExtractBannerDataEmptyData() (+18 more)
+
+### Community 3 - "main.go"
+Cohesion: 0.16
+Nodes (23): fetchSecurityTxt(), getOrCreateHostAndService(), getTargets(), Context, WaitGroup, isDomainName(), main(), processProtocol() (+15 more)
+
+### Community 4 - "Parse"
 Cohesion: 0.18
-Nodes (24): extractBannerData(), extractHTMLTitle(), extractSoftwareFromBanner(), extractTLSInfo(), fetchSecurityTxt(), getDefaultPort(), getOrCreateHostAndService(), getProtocolsToScan() (+16 more)
+Nodes (19): Parse(), T, TestBuildSQLASN(), TestBuildSQLCityAndVersionUseILIKE(), TestBuildSQLMultipleConditionsOrderAndPlaceholders(), TestBuildSQLNoConditions(), TestBuildSQLSingleCondition(), TestParseCountryUppercased() (+11 more)
 
-### Community 3 - "Banner Grabber"
-Cohesion: 0.14
-Nodes (14): getTargets(), Batch, Context, Mutex, statsCounter, Time, WaitGroup, ingestWorker() (+6 more)
+### Community 5 - "ingestWorker"
+Cohesion: 0.15
+Nodes (12): getTargets(), Batch, Context, Mutex, statsCounter, Time, WaitGroup, ingestWorker() (+4 more)
 
-### Community 4 - "Data Models"
-Cohesion: 0.20
-Nodes (11): Time, Time, Time, BaseDomain, BaseDomainWithSubdomains, Domain, Host, HostDetail (+3 more)
+### Community 6 - "Enricher"
+Cohesion: 0.18
+Nodes (15): B, Enricher, GeoData, ipinfoRecord, NewEnricher(), parseASN(), BenchmarkEnrich(), T (+7 more)
 
-### Community 5 - "ZGrab2 Integration"
+### Community 7 - "main_test.go"
+Cohesion: 0.25
+Nodes (18): parseHostIDs(), parsePorts(), T, TestParseHostIDs(), TestParseHostIDsEmpty(), TestParseHostIDsInvalid(), TestParseHostIDsTrimsWhitespace(), TestParsePortsCommaList() (+10 more)
+
+### Community 8 - "main_test.go"
+Cohesion: 0.26
+Nodes (14): ipToLockID(), parseRecordTypes(), readDomains(), T, TestIPToLockIDDeterministic(), TestIPToLockIDDiffersAcrossIPs(), TestNullInt64(), TestNullString() (+6 more)
+
+### Community 9 - "runZGrab2BatchLib"
 Cohesion: 0.31
 Nodes (9): convertScanResult(), getZGrab2Scanner(), Context, runZGrab2BatchLib(), scanTargetWithZGrab2(), ZGrabResult, ScanFlags, Scanner (+1 more)
 
-### Community 6 - "GeoIP Enrichment"
+### Community 10 - "parser_test.go"
 Cohesion: 0.36
-Nodes (5): Enricher, GeoData, NewEnricher(), IP, Reader
+Nodes (9): T, TestIsSecondLevelTLD(), TestIsUSStateCode(), TestParseDomainBasic(), TestParseDomainMultiLevelSubdomain(), TestParseDomainNil(), TestParseDomainNormalizesCaseAndWhitespace(), TestParseDomainSecondLevelTLDs() (+1 more)
 
-### Community 7 - "Search Query Parser"
+### Community 11 - "main.go"
+Cohesion: 0.39
+Nodes (7): apply(), Context, main(), migrationFiles(), migrationsDir(), run(), Conn
+
+### Community 12 - "domain.go"
 Cohesion: 0.36
-Nodes (4): Parse(), tokenize(), Condition, Query
+Nodes (7): Host, Time, BaseDomain, BaseDomainWithSubdomains, HostDetail, Subdomain, Service
 
-### Community 8 - "Project Documentation"
+### Community 13 - "envInt"
+Cohesion: 0.57
+Nodes (6): envInt(), T, TestEnvIntDefault(), TestEnvIntInvalidFallsBackToDefault(), TestEnvIntNonPositiveFallsBackToDefault(), TestEnvIntValid()
+
+### Community 14 - "CLAUDE.md"
 Cohesion: 0.40
 Nodes (5): GeoIP Enrichment, Scan Pipeline, Query Language, README, VERIFICATION_SUMMARY
 
-### Community 9 - "Domain Parser"
+### Community 15 - "parser.go"
 Cohesion: 0.70
 Nodes (4): ParsedDomain, isSecondLevelTLD(), isUSStateCode(), ParseDomain()
 
+### Community 16 - "service.go"
+Cohesion: 0.67
+Nodes (3): Time, Service, ServiceResult
+
 ## Knowledge Gaps
-- **5 isolated node(s):** `github.com/cakrawala`, `reset-db.sh script`, `setup-env.sh script`, `DATABASE_URL`, `VERIFICATION_SUMMARY`
+- **5 isolated node(s):** `setup-env.sh script`, `DATABASE_URL`, `VERIFICATION_SUMMARY`, `github.com/cakrawala`, `ipinfoRecord`
   These have ≤1 connection - possible missing edges or undocumented components.
-- **3 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **5 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Pool` connect `HTTP API Server` to `DNS Resolver`, `Port Scanner`, `Banner Grabber`?**
-  _High betweenness centrality (0.411) - this node is a cross-community bridge._
-- **Why does `processProtocol()` connect `Port Scanner` to `HTTP API Server`, `ZGrab2 Integration`, `Domain Parser`?**
-  _High betweenness centrality (0.143) - this node is a cross-community bridge._
-- **Why does `worker()` connect `DNS Resolver` to `HTTP API Server`, `GeoIP Enrichment`?**
-  _High betweenness centrality (0.114) - this node is a cross-community bridge._
-- **Are the 2 inferred relationships involving `processProtocol()` (e.g. with `runZGrab2BatchLib()` and `ParseDomain()`) actually correct?**
-  _`processProtocol()` has 2 INFERRED edges - model-reasoned connections that need verification._
-- **Are the 2 inferred relationships involving `processDomainWithRetry()` (e.g. with `ParseDomain()` and `IP`) actually correct?**
-  _`processDomainWithRetry()` has 2 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `github.com/cakrawala`, `reset-db.sh script`, `setup-env.sh script` to the rest of the system?**
+- **Why does `Pool` connect `Pool` to `main.go`, `main.go`, `ingestWorker`?**
+  _High betweenness centrality (0.299) - this node is a cross-community bridge._
+- **Why does `Parse()` connect `Parse` to `main.go`, `Pool`, `main.go`, `ingestWorker`?**
+  _High betweenness centrality (0.161) - this node is a cross-community bridge._
+- **Why does `main()` connect `main.go` to `main_test.go`, `Pool`, `Parse`, `Enricher`?**
+  _High betweenness centrality (0.125) - this node is a cross-community bridge._
+- **Are the 17 inferred relationships involving `Parse()` (e.g. with `handleSearch()` and `main()`) actually correct?**
+  _`Parse()` has 17 INFERRED edges - model-reasoned connections that need verification._
+- **What connects `setup-env.sh script`, `DATABASE_URL`, `VERIFICATION_SUMMARY` to the rest of the system?**
   _5 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `DNS Resolver` be split into smaller, more focused modules?**
-  _Cohesion score 0.13548387096774195 - nodes in this community are weakly interconnected._
+- **Should `main.go` be split into smaller, more focused modules?**
+  _Cohesion score 0.1425287356321839 - nodes in this community are weakly interconnected._
+- **Should `Pool` be split into smaller, more focused modules?**
+  _Cohesion score 0.1330049261083744 - nodes in this community are weakly interconnected._

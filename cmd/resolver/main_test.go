@@ -1,11 +1,57 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
+
+func TestDNSQuerySlotsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	slots := make(chan struct{}, 1)
+	started := false
+	err := withDNSQuerySlot(ctx, slots, time.Second, func(context.Context) error {
+		started = true
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if started {
+		t.Fatal("lookup started after cancellation")
+	}
+	if len(slots) != 0 {
+		t.Fatalf("slot leaked after canceled acquisition: %d", len(slots))
+	}
+}
+
+func TestDNSQuerySlotsReleased(t *testing.T) {
+	slots := make(chan struct{}, 1)
+	if err := withDNSQuerySlot(context.Background(), slots, time.Second, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("lookup failed: %v", err)
+	}
+	if len(slots) != 0 {
+		t.Fatalf("slot leaked after successful lookup: %d", len(slots))
+	}
+}
+
+func TestDNSLookupCompleted(t *testing.T) {
+	if !dnsLookupCompleted(nil) {
+		t.Fatal("nil error should be authoritative")
+	}
+	if !dnsLookupCompleted(&net.DNSError{Err: "no such host", IsNotFound: true}) {
+		t.Fatal("not-found DNS answer should be authoritative")
+	}
+	if dnsLookupCompleted(context.DeadlineExceeded) {
+		t.Fatal("timeout must not be reconciled as an empty answer")
+	}
+}
 
 func TestParseRecordTypes(t *testing.T) {
 	got := parseRecordTypes("A,MX,NS,TXT")

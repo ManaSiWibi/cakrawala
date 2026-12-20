@@ -1,9 +1,22 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/cakrawala/internal/db"
 )
+
+func TestScannerUpsertReactivatesAndRefreshesIdentifiedService(t *testing.T) {
+	for _, fragment := range []string{"UPDATE services existing", "inactive_at = NULL", "existing.host_id = $2 AND existing.port = $3"} {
+		if !strings.Contains(scannerServiceUpsertSQL, fragment) {
+			t.Fatalf("scanner upsert missing %q", fragment)
+		}
+	}
+}
 
 func TestParsePortsSingle(t *testing.T) {
 	got, err := parsePorts("443")
@@ -175,5 +188,61 @@ func TestStatsCounterMarkHostProcessedDedups(t *testing.T) {
 	s.markHostProcessed(2)
 	if got := s.getHostsProcessedCount(); got != 2 {
 		t.Errorf("hosts processed = %d, want 2", got)
+	}
+}
+
+func TestServiceLockIDDeterministic(t *testing.T) {
+	first := db.ServiceLockID(42, 443)
+	if first != db.ServiceLockID(42, 443) {
+		t.Fatal("service lock ID is not deterministic")
+	}
+	if first == db.ServiceLockID(43, 443) || first == db.ServiceLockID(42, 8443) {
+		t.Fatal("different host/port pairs unexpectedly share the lock ID")
+	}
+}
+
+func TestScanDedupKeysOnHostPortAndProtocol(t *testing.T) {
+	d := &scanDedup{seen: make(map[scanResult]struct{})}
+	base := scanResult{hostID: 1, port: 443, proto: "tcp"}
+	if !d.first(base) {
+		t.Fatal("first sighting must pass")
+	}
+	if d.first(base) {
+		t.Fatal("repeat sighting must be dropped")
+	}
+	for name, other := range map[string]scanResult{
+		"other host":     {hostID: 2, port: 443, proto: "tcp"},
+		"other port":     {hostID: 1, port: 8443, proto: "tcp"},
+		"other protocol": {hostID: 1, port: 443, proto: "udp"},
+	} {
+		if !d.first(other) {
+			t.Fatalf("%s must not be treated as a duplicate", name)
+		}
+	}
+}
+
+func TestClassifyScanBatchResultKeepsEveryStatement(t *testing.T) {
+	items := []scanBatchItem{
+		{result: scanResult{hostID: 1, port: 80}},
+		{result: scanResult{hostID: 2, port: 443}},
+		{result: scanResult{hostID: 3, port: 22}},
+	}
+	saved, failed := classifyScanBatchResult(items, []error{nil, errors.New("transient"), nil})
+	if len(saved) != 2 || len(failed) != 1 || failed[0].result.hostID != 2 {
+		t.Fatalf("saved=%+v failed=%+v; expected only second item to fail", saved, failed)
+	}
+	if failed[0].lastErr == nil || failed[0].lastErr.Error() != "transient" {
+		t.Fatalf("failed item lastErr = %v, want the statement error for the sink", failed[0].lastErr)
+	}
+	if got := scannerRetryDelay(99); got != scannerRetryMaxDelay {
+		t.Fatalf("retry delay = %v, want bounded %v", got, scannerRetryMaxDelay)
+	}
+}
+
+func TestWaitScannerRetryHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitScannerRetry(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitScannerRetry error = %v, want context canceled", err)
 	}
 }

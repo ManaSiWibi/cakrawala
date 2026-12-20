@@ -54,6 +54,21 @@ func TestParseDomainNormalizesCaseAndWhitespace(t *testing.T) {
 	}
 }
 
+func TestParseDomainUsesPrivatePublicSuffixes(t *testing.T) {
+	pd := ParseDomain("tenant.blogspot.com")
+	if pd == nil || pd.BaseDomain != "tenant.blogspot.com" || pd.TLD != "blogspot.com" || !pd.IsBaseDomain {
+		t.Fatalf("unexpected private-suffix result: %+v", pd)
+	}
+}
+
+func TestParseDomainRejectsMalformedNamesAndIPs(t *testing.T) {
+	for _, input := range []string{"a..example.com", "-bad.example.com", "192.0.2.1"} {
+		if got := ParseDomain(input); got != nil {
+			t.Errorf("ParseDomain(%q) = %+v, want nil", input, got)
+		}
+	}
+}
+
 func TestParseDomainSecondLevelTLDs(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -107,25 +122,5 @@ func TestParseDomainSecondLevelTLDs(t *testing.T) {
 				t.Errorf("IsBaseDomain = %v, want %v", pd.IsBaseDomain, tt.wantIsBase)
 			}
 		})
-	}
-}
-
-func TestIsUSStateCode(t *testing.T) {
-	if !isUSStateCode("ca") {
-		t.Error("expected 'ca' to be a valid US state code")
-	}
-	if isUSStateCode("zz") {
-		t.Error("expected 'zz' to not be a valid US state code")
-	}
-}
-
-func TestIsSecondLevelTLD(t *testing.T) {
-	for _, s := range []string{"co", "com", "org", "net", "gov", "ac", "sch", "or"} {
-		if !isSecondLevelTLD(s) {
-			t.Errorf("expected %q to be a recognized second-level TLD label", s)
-		}
-	}
-	if isSecondLevelTLD("notasld") {
-		t.Error("expected 'notasld' to not be a recognized second-level TLD label")
 	}
 }

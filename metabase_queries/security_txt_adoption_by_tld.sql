@@ -2,7 +2,7 @@
 -- Summarizes adoption across domains grouped by TLD.
 -- Optional parameter: tld (e.g., 'go.id') to filter results
 -- Performance approach:
--- - Pre-scope subdomains and their A-record hosts
+-- - Pre-scope subdomains and their active A-record hosts
 -- - Join to web services once; aggregate with bool_or instead of scalar EXISTS per row
 
 WITH scoped AS (
@@ -17,13 +17,16 @@ WITH scoped AS (
 a_hosts AS (
   SELECT dr.subdomain_id, dr.host_id
   FROM public.dns_records dr
-  WHERE dr.record_type = 'A' AND dr.host_id IS NOT NULL
+  WHERE dr.inactive_at IS NULL
+    AND dr.record_type IN ('A', 'AAAA')
+    AND dr.host_id IS NOT NULL
 ),
 svc_security AS (
   SELECT sv.host_id, sv.metadata -> 'security_txt' AS sec
-  FROM public.services sv
-  WHERE sv.protocol IN ('http', 'https')
-    AND jsonb_exists(sv.metadata, 'security_txt')
+	FROM public.services sv
+	WHERE sv.protocol IN ('http', 'https')
+	  AND sv.inactive_at IS NULL
+	  AND jsonb_exists(sv.metadata, 'security_txt')
 ),
 joined AS (
   SELECT
@@ -58,5 +61,3 @@ SELECT
 FROM domain_rollup sr
 GROUP BY sr.tld
 ORDER BY "Adopted Domains" DESC, "Checked Domains" DESC, sr.tld;
-
-

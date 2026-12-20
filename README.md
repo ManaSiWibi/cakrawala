@@ -4,7 +4,7 @@ A small-scale Shodan-like service built with Go and PostgreSQL that scans, enric
 
 ## Prerequisites
 
-1. **Go 1.21+** - Install from [golang.org](https://golang.org/dl/)
+1. **Go 1.25+** - Install from [golang.org](https://golang.org/dl/)
 2. **PostgreSQL 15+** - Install and start PostgreSQL server
 3. **External Tools:**
    - **Naabu:** `go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest`
@@ -34,10 +34,11 @@ createdb scanbase
 psql -c "CREATE DATABASE scanbase;"
 ```
 
-Apply the schema:
+Apply the baseline schema and all ordered migrations:
 
 ```bash
-psql scanbase < migrations/schema.sql
+export DATABASE_URL="postgres://user:password@localhost:5432/scanbase"
+./migrate.sh
 ```
 
 ### 2. Install Dependencies
@@ -168,8 +169,23 @@ The advanced query parser supports:
 - `port:80` - Search by port number
 - `country:US` - Search by country code (2-letter)
 - `asn:12345` - Search by ASN number
-- `city:New York` - Search by city name
-- Multiple conditions: `software:Apache port:80 country:US`
+- `city:"New York"` - Search by a multi-word city name
+- `cidr:203.0.113.0/24` - Search within an IPv4 or IPv6 network
+- `cctld:id` - Search services linked to domains with the Indonesian ccTLD; multi-label suffixes such as `co.id` also match
+- Multiple conditions: `software:Apache port:80 country:US cctld:id`
+
+### Admin dashboard
+
+The dashboard includes an operator panel for recent ingestion activity and allowlisted resolver, scanner, and grabber jobs. The admin API is **disabled unless `ADMIN_TOKEN` is configured**; it uses a separate bearer token from `API_AUTH_TOKEN`.
+
+Set a strong secret in `.env` before starting the Compose deployment:
+
+```bash
+ADMIN_TOKEN=<strong-random-secret>
+docker compose -p cakrawala-app -f compose.yaml up -d --build
+```
+
+Open `http://127.0.0.1:8080` locally or `http://100.112.31.127:8080` over Tailscale, then enter the admin token. Admin job history contains parameters and status only; process output is not retained. Only one job runs at a time. Scanner jobs require explicit ports (full-port scans are not available through the dashboard); resolver and grabber jobs use the domain list and IPInfo database mounted into the API container.
 
 ## Project Structure
 
@@ -185,7 +201,8 @@ cakrawala/
 │   ├── geoip/        # GeoIP enrichment logic
 │   └── models/       # Data models
 ├── migrations/
-│   └── schema.sql    # Database schema
+│   ├── schema.sql    # Baseline database schema
+│   └── NNN_*.sql     # Required ordered migrations (run via migrate.sh)
 └── go.mod
 ```
 
@@ -228,4 +245,3 @@ notice on the deploying side.
 ## License
 
 MIT
-

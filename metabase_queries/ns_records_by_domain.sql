@@ -8,7 +8,7 @@ SELECT
   s.full_domain_name AS "Subdomain",
   dr.record_target AS "NS Host",
   h.ip_address AS "NS IP",
-  h.organization AS "Organization",
+  a.organization AS "Organization",
   h.asn AS "ASN",
   h.country_code AS "Country",
   h.continent_code AS "Continent",
@@ -16,11 +16,21 @@ SELECT
   MAX(dr.last_resolved) AS "Last Seen"
 FROM public.base_domains bd
 JOIN public.subdomains s ON bd.base_domain_id = s.base_domain_id
-JOIN public.dns_records dr ON s.subdomain_id = dr.subdomain_id
+JOIN public.dns_records dr ON s.subdomain_id = dr.subdomain_id AND dr.inactive_at IS NULL
 LEFT JOIN public.hosts h ON dr.host_id = h.host_id
-WHERE bd.tld = '{{tld}}'
+LEFT JOIN public.asns a ON a.asn = h.asn
+WHERE bd.tld = {{tld}}
   AND dr.record_type = 'NS'
-  [[AND h.organization ILIKE '%' || {{org}} || '%']]
+  [[AND a.organization ILIKE '%' || {{org}} || '%']]
+GROUP BY
+  bd.domain_name,
+  s.full_domain_name,
+  dr.record_target,
+  h.ip_address,
+  a.organization,
+  h.asn,
+  h.country_code,
+  h.continent_code
 ORDER BY
   "Base Domain",
   "Subdomain",

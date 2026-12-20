@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+*.mmdb
+/api
+/scanner
+/grabber
+/resolver
+/migrate
+data
+domains.txt
+test-domains.txt
+extracted_tlds.txt
+frontend/node_modules
+frontend/dist
+internal/webui/dist

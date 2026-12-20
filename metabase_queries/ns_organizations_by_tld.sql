@@ -4,7 +4,7 @@
 -- Optional parameter: org (filters by organization name)
 
 SELECT
-  COALESCE(h.organization, 'Unknown') AS "Organization",
+  COALESCE(a.organization, 'Unknown') AS "Organization",
   COUNT(DISTINCT dr.record_target) AS "Unique NS Hosts",
   COUNT(DISTINCT s.subdomain_id) AS "Domains Using This NS",
   COUNT(DISTINCT bd.base_domain_id) AS "Base Domains",
@@ -16,15 +16,16 @@ SELECT
   MAX(dr.last_resolved) AS "Last Seen"
 FROM public.base_domains bd
 JOIN public.subdomains s ON bd.base_domain_id = s.base_domain_id
-JOIN public.dns_records dr ON s.subdomain_id = dr.subdomain_id
+JOIN public.dns_records dr ON s.subdomain_id = dr.subdomain_id AND dr.inactive_at IS NULL
 LEFT JOIN public.hosts h ON dr.host_id = h.host_id
-WHERE bd.tld = '{{tld}}'
+LEFT JOIN public.asns a ON a.asn = h.asn
+WHERE bd.tld = {{tld}}
   AND dr.record_type = 'NS'
-  AND h.organization IS NOT NULL
-  AND h.organization <> ''
-  [[AND h.organization ILIKE '%' || {{org}} || '%']]
+  AND a.organization IS NOT NULL
+  AND a.organization <> ''
+  [[AND a.organization ILIKE '%' || {{org}} || '%']]
 GROUP BY
-  COALESCE(h.organization, 'Unknown'),
+  COALESCE(a.organization, 'Unknown'),
   h.asn,
   h.country_code,
   h.continent_code
@@ -32,4 +33,3 @@ ORDER BY
   "Domains Using This NS" DESC,
   "Unique NS Hosts" DESC,
   "Organization";
-

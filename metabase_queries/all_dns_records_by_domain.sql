@@ -11,19 +11,19 @@ SELECT DISTINCT
   dr.record_target AS "Target/Host",
   dr.record_priority AS "Priority",
   dr.txt_value AS "TXT Value",
-  h.ip_address AS "IP Address",
-  h.organization AS "Organization",
+  a.organization AS "Organization",
   h.asn AS "ASN",
   h.country_code AS "Country",
   h.continent_code AS "Continent",
   dr.last_resolved AS "Last Resolved"
 FROM public.base_domains bd
 JOIN public.subdomains s ON bd.base_domain_id = s.base_domain_id
-JOIN public.dns_records dr ON s.subdomain_id = dr.subdomain_id
+JOIN public.dns_records dr ON s.subdomain_id = dr.subdomain_id AND dr.inactive_at IS NULL
 LEFT JOIN public.hosts h ON dr.host_id = h.host_id
-WHERE bd.tld = '{{tld}}'
+LEFT JOIN public.asns a ON a.asn = h.asn
+WHERE bd.tld = {{tld}}
   [[AND dr.record_type = {{record_type}}]]
-  [[AND h.organization ILIKE '%' || {{org}} || '%']]
+  [[AND a.organization ILIKE '%' || {{org}} || '%']]
 ORDER BY
   "Base Domain",
   "Subdomain",

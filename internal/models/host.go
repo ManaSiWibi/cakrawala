@@ -11,6 +11,7 @@ type Host struct {
 	ContinentCode string    `json:"continent_code,omitempty"`
 	ASN           int64     `json:"asn,omitempty"`
 	Organization  string    `json:"organization,omitempty"`
+	ASDomain      string    `json:"as_domain,omitempty"`
 	FirstSeen     time.Time `json:"first_seen"`
 	LastSeen      time.Time `json:"last_seen"`
 }

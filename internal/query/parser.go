@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Query represents a parsed search query
+// Query represents a parsed search query.
 type Query struct {
 	Software   string
 	Port       int
@@ -16,10 +16,11 @@ type Query struct {
 	City       string
 	Version    string
 	CIDR       string
+	CCTLD      string
 	Conditions []Condition
 }
 
-// Condition represents a single query condition
+// Condition represents a single query condition.
 type Condition struct {
 	Field  string
 	Value  string
@@ -27,146 +28,112 @@ type Condition struct {
 	Number int64  // For numeric fields
 }
 
-// Parse parses a query string into a Query struct
+// Parse parses a query string into a Query struct. Every predicate must be
+// understood and valid; silently dropping a predicate would broaden a query.
 func Parse(queryStr string) (*Query, error) {
-	q := &Query{
-		Conditions: []Condition{},
-	}
-
-	if queryStr == "" {
+	q := &Query{Conditions: []Condition{}}
+	if strings.TrimSpace(queryStr) == "" {
 		return q, nil
 	}
 
-	// Split on whitespace, but preserve quoted strings
-	tokens := tokenize(queryStr)
-
+	tokens, err := tokenize(queryStr)
+	if err != nil {
+		return nil, err
+	}
 	for _, token := range tokens {
 		if token == "" {
 			continue
 		}
-
-		// Check if it's a key:value pair
 		if !strings.Contains(token, ":") {
-			// Free text search - treat as software search
-			cond := Condition{
-				Field: "software",
-				Value: token,
-				Op:    "like",
-			}
-			q.Conditions = append(q.Conditions, cond)
+			q.Conditions = append(q.Conditions, Condition{Field: "software", Value: token, Op: "like"})
 			continue
 		}
 
 		parts := strings.SplitN(token, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
 		key := strings.ToLower(strings.TrimSpace(parts[0]))
-		value := strings.TrimSpace(parts[1])
-
-		// Remove quotes if present
-		value = strings.Trim(value, `"'`)
-
-		cond := Condition{
-			Field: key,
-			Value: value,
-			Op:    "eq",
+		value := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+		if key == "" || value == "" {
+			return nil, fmt.Errorf("invalid predicate %q", token)
 		}
+		cond := Condition{Field: key, Value: value, Op: "eq"}
 
-		// Determine operation and parse value
 		switch key {
 		case "software", "version", "city":
 			cond.Op = "like"
-			// Store in Query struct for convenience
-			if key == "software" {
+			switch key {
+			case "software":
 				q.Software = value
-			} else if key == "version" {
+			case "version":
 				q.Version = value
-			} else if key == "city" {
+			case "city":
 				q.City = value
 			}
 		case "port":
-			if port, err := strconv.Atoi(value); err == nil {
-				cond.Op = "eq"
-				cond.Number = int64(port)
-				q.Port = port
-			} else {
-				// Invalid port, skip
-				continue
+			port, err := strconv.Atoi(value)
+			if err != nil || port < 1 || port > 65535 {
+				return nil, fmt.Errorf("invalid port %q", value)
 			}
+			cond.Number = int64(port)
+			q.Port = port
 		case "asn":
-			if asn, err := strconv.ParseInt(value, 10, 64); err == nil {
-				cond.Op = "eq"
-				cond.Number = asn
-				q.ASN = asn
-			} else {
-				// Invalid ASN, skip
-				continue
+			asn, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || asn < 0 {
+				return nil, fmt.Errorf("invalid ASN %q", value)
 			}
+			cond.Number = asn
+			q.ASN = asn
 		case "country":
-			cond.Op = "eq"
-			// Country codes should be uppercase; country_code is stored uppercase and
-			// compared with "=", so cond.Value must also be uppercased or lowercase
-			// input (e.g. "country:us") would never match any row.
 			value = strings.ToUpper(value)
-			cond.Value = value
-			if len(value) == 2 {
-				q.Country = value
+			if len(value) != 2 {
+				return nil, fmt.Errorf("country must be a two-letter code")
 			}
+			cond.Value = value
+			q.Country = value
+		case "cctld":
+			value = strings.TrimPrefix(strings.ToLower(value), ".")
+			if len(value) != 2 || value[0] < 'a' || value[0] > 'z' || value[1] < 'a' || value[1] > 'z' {
+				return nil, fmt.Errorf("ccTLD must be a two-letter country-code suffix")
+			}
+			cond.Value = value
+			q.CCTLD = value
 		case "cidr":
-			// Accept a bare IP (treated as a /32 or /128) or an explicit CIDR range.
 			prefix, err := netip.ParsePrefix(value)
 			if err != nil {
 				addr, addrErr := netip.ParseAddr(value)
 				if addrErr != nil {
-					// Invalid CIDR/IP, skip
-					continue
+					return nil, fmt.Errorf("invalid CIDR/IP %q", value)
 				}
 				prefix = netip.PrefixFrom(addr, addr.BitLen())
 			}
-			cond.Op = "eq"
 			cond.Value = prefix.String()
 			q.CIDR = prefix.String()
 		default:
-			// Unknown field, skip
-			continue
+			return nil, fmt.Errorf("unknown query field %q", key)
 		}
-
 		q.Conditions = append(q.Conditions, cond)
 	}
-
 	return q, nil
 }
 
-// tokenize splits a query string into tokens on unquoted whitespace, preserving
-// quoted strings (including a leading "field:" prefix immediately followed by a
-// quote, e.g. city:"New York") as a single token.
-func tokenize(query string) []string {
+// tokenize splits a query string on unquoted whitespace, preserving quoted
+// strings (including field:"quoted value") as one token.
+func tokenize(query string) ([]string, error) {
 	var tokens []string
 	var current strings.Builder
 	inQuotes := false
-	quoteChar := byte(0)
-
+	var quoteChar byte
 	for i := 0; i < len(query); i++ {
 		char := query[i]
-
 		switch {
 		case (char == '"' || char == '\'') && !inQuotes:
-			// Enter quoted mode. The quote character itself is not part of the
-			// value, and does not end whatever token is already being built -
-			// this is what lets `field:"quoted value"` stay as one token.
 			inQuotes = true
 			quoteChar = char
 		case inQuotes && char == quoteChar:
-			// Exit quoted mode. Also not part of the value.
 			inQuotes = false
 			quoteChar = 0
 		case inQuotes:
-			// Inside quotes, everything is literal: spaces and any other quote
-			// character (e.g. an apostrophe inside a double-quoted value).
 			current.WriteByte(char)
-		case char == ' ' || char == '\t':
+		case char == ' ' || char == '\t' || char == '\n' || char == '\r':
 			if current.Len() > 0 {
 				tokens = append(tokens, current.String())
 				current.Reset()
@@ -175,68 +142,69 @@ func tokenize(query string) []string {
 			current.WriteByte(char)
 		}
 	}
-
+	if inQuotes {
+		return nil, fmt.Errorf("unterminated quoted value")
+	}
 	if current.Len() > 0 {
 		tokens = append(tokens, current.String())
 	}
-
-	return tokens
+	return tokens, nil
 }
 
-// BuildSQL builds a SQL WHERE clause and parameters from the query
+// BuildSQL builds a parameterized SQL WHERE clause and parameters.
 func (q *Query) BuildSQL() (string, []interface{}) {
 	if len(q.Conditions) == 0 {
 		return "", []interface{}{}
 	}
-
-	var conditions []string
-	var params []interface{}
-	paramIndex := 1
-
-	for _, cond := range q.Conditions {
+	conditions := make([]string, 0, len(q.Conditions))
+	params := make([]interface{}, 0, len(q.Conditions))
+	for i, cond := range q.Conditions {
+		param := i + 1
 		switch cond.Field {
 		case "software":
-			conditions = append(conditions, fmt.Sprintf("s.software ILIKE $%d", paramIndex))
+			conditions = append(conditions, fmt.Sprintf("s.software ILIKE $%d", param))
 			params = append(params, "%"+cond.Value+"%")
-			paramIndex++
 		case "version":
-			conditions = append(conditions, fmt.Sprintf("s.version ILIKE $%d", paramIndex))
+			conditions = append(conditions, fmt.Sprintf("s.version ILIKE $%d", param))
 			params = append(params, "%"+cond.Value+"%")
-			paramIndex++
 		case "port":
-			conditions = append(conditions, fmt.Sprintf("s.port = $%d", paramIndex))
+			conditions = append(conditions, fmt.Sprintf("s.port = $%d", param))
 			params = append(params, cond.Number)
-			paramIndex++
 		case "country":
-			conditions = append(conditions, fmt.Sprintf("h.country_code = $%d", paramIndex))
+			conditions = append(conditions, fmt.Sprintf("h.country_code = $%d", param))
 			params = append(params, cond.Value)
-			paramIndex++
 		case "asn":
-			conditions = append(conditions, fmt.Sprintf("h.asn = $%d", paramIndex))
+			conditions = append(conditions, fmt.Sprintf("h.asn = $%d", param))
 			params = append(params, cond.Number)
-			paramIndex++
 		case "city":
-			conditions = append(conditions, fmt.Sprintf("h.city ILIKE $%d", paramIndex))
+			conditions = append(conditions, fmt.Sprintf("h.city ILIKE $%d", param))
 			params = append(params, "%"+cond.Value+"%")
-			paramIndex++
 		case "cidr":
-			conditions = append(conditions, fmt.Sprintf("h.ip_address <<= $%d::cidr", paramIndex))
+			conditions = append(conditions, fmt.Sprintf("h.ip_address <<= $%d::cidr", param))
 			params = append(params, cond.Value)
-			paramIndex++
+		case "cctld":
+			conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM dns_records dr JOIN subdomains sd ON sd.subdomain_id = dr.subdomain_id JOIN base_domains bd ON bd.base_domain_id = sd.base_domain_id WHERE dr.host_id = h.host_id AND dr.inactive_at IS NULL AND (bd.tld = $%d OR bd.tld LIKE '%%.%%' || $%d))", param, param))
+			params = append(params, cond.Value)
+		default:
+			// Parse prevents this path for user input. Keep BuildSQL safe for a
+			// manually constructed Query as well by refusing unknown predicates.
+			return "", nil
 		}
 	}
-
-	whereClause := strings.Join(conditions, " AND ")
-	return whereClause, params
+	return strings.Join(conditions, " AND "), params
 }
 
-// Validate validates the query
+// Validate validates manually constructed queries before they reach SQL.
 func (q *Query) Validate() error {
-	// Basic validation - can be extended
+	for _, condition := range q.Conditions {
+		switch condition.Field {
+		case "software", "version", "city", "country", "cidr", "port", "asn", "cctld":
+		default:
+			return fmt.Errorf("unknown query field %q", condition.Field)
+		}
+	}
 	return nil
 }
 
-// HasConditions returns true if the query has any conditions
-func (q *Query) HasConditions() bool {
-	return len(q.Conditions) > 0
-}
+// HasConditions returns true if the query has any conditions.
+func (q *Query) HasConditions() bool { return len(q.Conditions) > 0 }

@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/binary"
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -20,13 +20,10 @@ import (
 	"syscall"
 	"time"
 
-	"crypto/md5"
-	"crypto/sha256"
 	"log/slog"
 
 	"github.com/cakrawala/internal/db"
 	"github.com/cakrawala/internal/domain"
-	"github.com/jackc/pgx/v5"
 )
 
 // Global counter for logging raw responses (only first 5)
@@ -67,10 +64,28 @@ func main() {
 		Level: slog.LevelInfo,
 	}))
 	slog.SetDefault(logger)
+	if *workers <= 0 {
+		slog.Error("workers must be greater than zero")
+		os.Exit(2)
+	}
+	if *days < 0 {
+		slog.Error("days must not be negative")
+		os.Exit(2)
+	}
+	if *port < 0 || *port > 65535 {
+		slog.Error("port must be between 0 and 65535")
+		os.Exit(2)
+	}
 
 	// Setup graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	hadFailures := false
+	defer func() {
+		if hadFailures {
+			os.Exit(1)
+		}
+	}()
 
 	// Handle interrupt signals (Ctrl+C, SIGTERM)
 	sigChan := make(chan os.Signal, 1)
@@ -85,7 +100,8 @@ func main() {
 	// Initialize database
 	dbPool, err := db.NewPool(ctx)
 	if err != nil {
-		slog.Error("Failed to create database pool", "error", err)
+		// Wrapped database errors may carry DSN material; do not log the error value.
+		slog.Error("Failed to create database pool; check DATABASE_URL")
 		os.Exit(1)
 	}
 	defer dbPool.Close()
@@ -93,8 +109,8 @@ func main() {
 	// Test database connection before proceeding
 	slog.Info("Testing database connection...")
 	if err := dbPool.HealthCheck(ctx); err != nil {
-		slog.Error("Cannot connect to database", "error", err)
-		slog.Error("Please check your DATABASE_URL and ensure PostgreSQL is running")
+		// Do not log the error value: it may embed DSN or server diagnostics.
+		slog.Error("Cannot connect to database; check DATABASE_URL and PostgreSQL status")
 		os.Exit(1)
 	}
 	slog.Info("✓ Database connection successful")
@@ -158,6 +174,7 @@ func main() {
 				break
 			}
 			slog.Error("Failed to process protocol", "protocol", protocolInfo.Name, "error", err)
+			hadFailures = true
 			// Continue with next protocol instead of exiting
 			continue
 		}
@@ -237,6 +254,16 @@ func getProtocolsToScan(protocol string, port int) []protocolInfo {
 }
 
 func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port, days, workers int, rescan bool, host string, tldFilter string) error {
+	// Claim one write-generation token before snapshotting targets. Every
+	// service write from this protocol pass is conditional on no newer token,
+	// so a delayed older grabber run can never overwrite a fresher
+	// observation.
+	runGeneration, err := dbPool.NextServiceWriteGeneration(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to allocate service write generation: %w", err)
+	}
+	slog.Info("Allocated service write generation", "generation", runGeneration, "protocol", protocol, "port", port)
+
 	// For TLS/HTTPS on port 443, use domain names instead of IPs for better certificate handling
 	useDomainForTLS := (protocol == "tls" || protocol == "https") && port == 443
 
@@ -297,13 +324,13 @@ func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port
 		}
 
 		// Get or create host_id and service_id in database
-		hostID, serviceID, err := getOrCreateHostAndService(ctx, dbPool, ipAddress, port)
+		hostID, serviceID, err := getOrCreateHostAndService(ctx, dbPool, ipAddress, port, runGeneration)
 		if err != nil {
 			return fmt.Errorf("failed to get/create host and service: %w", err)
 		}
 
 		// Create target info
-		key := fmt.Sprintf("%s:%d", ipAddress, port)
+		key := serviceKey(ipAddress, port)
 		targets = []targetInfo{{
 			ip:         ipAddress,
 			port:       strconv.Itoa(port),
@@ -339,27 +366,28 @@ func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port
 		// Using library mode, we can process larger batches efficiently
 		targets = make([]targetInfo, 0, len(serviceMap))
 		for key, serviceID := range serviceMap {
-			parts := strings.Split(key, ":")
-			if len(parts) != 2 {
+			ipAddress, portText, splitErr := net.SplitHostPort(key)
+			if splitErr != nil {
+				slog.Warn("Invalid service target key", "key", key, "error", splitErr)
 				continue
 			}
 			// Get target name (domain for TLS/HTTPS, IP for others)
-			targetName := parts[0] // Default to IP
-			if name, ok := targetNameMap[key]; ok && name != "" && name != parts[0] {
+			targetName := ipAddress // Default to IP
+			if name, ok := targetNameMap[key]; ok && name != "" && name != ipAddress {
 				targetName = name
 				// Log first few to verify domain is being used
 				if len(targets) < 5 {
-					slog.Info("Using domain for target", "ip", parts[0], "domain", targetName, "port", parts[1], "protocol", protocol)
+					slog.Info("Using domain for target", "ip", ipAddress, "domain", targetName, "port", portText, "protocol", protocol)
 				}
 			} else {
 				// Log if domain not found (first few only)
 				if len(targets) < 5 {
-					slog.Info("Using IP for target (domain not found)", "ip", parts[0], "port", parts[1], "protocol", protocol, "key", key)
+					slog.Info("Using IP for target (domain not found)", "ip", ipAddress, "port", portText, "protocol", protocol, "key", key)
 				}
 			}
 			targets = append(targets, targetInfo{
-				ip:         parts[0],
-				port:       parts[1],
+				ip:         ipAddress,
+				port:       portText,
 				serviceID:  serviceID,
 				key:        key,
 				targetName: targetName,
@@ -370,17 +398,19 @@ func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port
 	// Create channel for scan results
 	resultChan := make(chan grabResult, workers*10)
 	var wg sync.WaitGroup
+	var ingestionFailed atomic.Bool
 
 	// Start ingestion workers
-	for i := 0; i < workers; i++ {
+	for range workers {
 		wg.Add(1)
-		go updateWorker(ctx, dbPool, resultChan, &wg)
+		go updateWorker(ctx, dbPool, resultChan, &wg, runGeneration, &ingestionFailed)
 	}
 
 	// Scan targets using zgrab2 (batch processing for efficiency)
 	slog.Info("Starting zgrab2 scans", "protocol", protocol, "port", port, "total_targets", len(targets))
 
 	scannedCount := 0
+	batchFailures := 0
 	const batchSize = 100
 	totalBatches := (len(targets) + batchSize - 1) / batchSize
 	slog.Info("Processing targets in batches", "total_targets", len(targets), "batch_size", batchSize, "total_batches", totalBatches)
@@ -415,11 +445,16 @@ func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port
 				slog.Info("Batch scan interrupted by shutdown", "batch_start", i)
 				break
 			}
-			slog.Warn("ZGrab2 batch scan failed", "batch_start", i, "batch_size", len(batch), "error", err)
-			// Continue with next batch
-			continue
+			batchFailures++
+			slog.Warn("ZGrab2 batch scan failed", "batch_start", i, "batch_size", len(batch), "partial_results", len(results), "error", err)
+			if len(results) == 0 {
+				continue
+			}
 		}
 		slog.Info("ZGrab2 batch completed", "batch_start", i, "results_returned", len(results))
+		if len(results) == 0 {
+			slog.Warn("ZGrab2 batch produced no successful observations; preserving existing service projections", "batch_start", i, "batch_size", len(batch), "observation_status", "failed_or_empty")
+		}
 		if len(results) > 0 {
 			slog.Info("ZGrab2 batch returned results", "batch_start", i, "results", len(results), "first_result_ip", results[0].IP)
 		} else {
@@ -456,7 +491,7 @@ func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port
 			}
 
 			// Use the port from the target to create the lookup key
-			key := fmt.Sprintf("%s:%d", result.IP, portNum)
+			key := serviceKey(result.IP, portNum)
 			serviceID, ok := serviceMap[key]
 			hostID, hasHostID := hostIDMap[key]
 			if !ok || !hasHostID {
@@ -534,6 +569,7 @@ func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port
 				httpBodyRaw:    bannerData.HTTPBodyRaw,
 				certificate:    bannerData.Certificate,
 				metadata:       metadata,
+				runGeneration:  runGeneration,
 			}:
 				scannedCount++
 				matchedCount++
@@ -571,6 +607,12 @@ func processProtocol(ctx context.Context, dbPool *db.Pool, protocol string, port
 	if ctx.Err() != nil {
 		slog.Info("Protocol processing interrupted", "protocol", protocol, "count", scannedCount)
 		return ctx.Err()
+	}
+	if ingestionFailed.Load() {
+		return fmt.Errorf("one or more grab results could not be ingested")
+	}
+	if batchFailures > 0 {
+		return fmt.Errorf("%d zgrab2 batches failed", batchFailures)
 	}
 
 	slog.Info("Protocol completed", "protocol", protocol, "count", scannedCount)
@@ -645,7 +687,7 @@ func fetchSecurityTxt(ctx context.Context, scheme, host string, port int) map[st
 	// Build candidate URLs
 	hostPort := host
 	if (scheme == "http" && port != 80) || (scheme == "https" && port != 443) {
-		hostPort = fmt.Sprintf("%s:%d", host, port)
+		hostPort = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 	candidates := []string{
 		fmt.Sprintf("%s://%s/.well-known/security.txt", scheme, hostPort),
@@ -738,73 +780,42 @@ func fetchSecurityTxt(ctx context.Context, scheme, host string, port int) map[st
 // upsertDomainAndSubdomain ensures rows exist for base domain and subdomain.
 // Returns (base_domain_id, subdomain_id)
 func upsertDomainAndSubdomain(ctx context.Context, dbPool *db.Pool, pd *domain.ParsedDomain) (int64, int64, error) {
-	// Base domains table stores registrable label without TLD in domain_name,
-	// and TLD separately. Derive base label from parsed base domain.
-	baseLabel := pd.BaseDomain
-	if pd.TLD != "" && strings.HasSuffix(baseLabel, "."+pd.TLD) {
-		baseLabel = strings.TrimSuffix(baseLabel, "."+pd.TLD)
-	}
-	// Upsert base domain
-	var baseDomainID int64
-	err := dbPool.QueryRow(ctx,
-		`SELECT base_domain_id FROM base_domains WHERE domain_name = $1 AND tld = $2`,
-		baseLabel, pd.TLD).Scan(&baseDomainID)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			// Insert
-			if err := dbPool.QueryRow(ctx,
-				`INSERT INTO base_domains (domain_name, tld)
-				 VALUES ($1, $2)
-				 ON CONFLICT DO NOTHING
-				 RETURNING base_domain_id`,
-				baseLabel, pd.TLD).Scan(&baseDomainID); err != nil {
-				// If no row returned (insert did nothing due to existing row), fetch the ID
-				if err == pgx.ErrNoRows {
-					if selErr := dbPool.QueryRow(ctx,
-						`SELECT base_domain_id FROM base_domains WHERE domain_name = $1 AND tld = $2`,
-						baseLabel, pd.TLD).Scan(&baseDomainID); selErr != nil {
-						return 0, 0, selErr
-					}
-				} else {
-					return 0, 0, err
-				}
-			}
-		} else {
-			return 0, 0, err
-		}
+	// Store the full lowercase registrable domain in domain_name. tld remains
+	// normalized metadata, while domain_name is the canonical unique key.
+	baseDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pd.BaseDomain), "."))
+	tld := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pd.TLD), "."))
+	fullDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pd.FullDomain), "."))
+	if baseDomain == "" || fullDomain == "" {
+		return 0, 0, fmt.Errorf("parsed domain has empty base or full domain")
 	}
 
-	// Upsert subdomain
-	subdomainName := pd.Subdomain
+	var baseDomainID int64
+	err := dbPool.QueryRow(ctx,
+		`INSERT INTO base_domains (domain_name, tld)
+		 VALUES ($1, $2)
+		 ON CONFLICT (domain_name) DO UPDATE
+		 SET tld = EXCLUDED.tld, last_seen = NOW()
+		 RETURNING base_domain_id`, baseDomain, tld).Scan(&baseDomainID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("upsert base domain: %w", err)
+	}
+
+	subdomainName := strings.ToLower(strings.TrimSpace(pd.Subdomain))
 	if subdomainName == "" {
 		subdomainName = "@"
 	}
 	var subdomainID int64
 	err = dbPool.QueryRow(ctx,
-		`SELECT subdomain_id FROM subdomains WHERE base_domain_id = $1 AND full_domain_name = $2`,
-		baseDomainID, pd.FullDomain).Scan(&subdomainID)
+		`INSERT INTO subdomains (base_domain_id, full_domain_name, subdomain_name, resolved)
+		 VALUES ($1, $2, $3, FALSE)
+		 ON CONFLICT (full_domain_name) DO UPDATE
+		 SET base_domain_id = EXCLUDED.base_domain_id,
+		     subdomain_name = EXCLUDED.subdomain_name,
+		     last_seen = NOW()
+		 RETURNING subdomain_id`, baseDomainID, fullDomain, subdomainName).Scan(&subdomainID)
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			if err := dbPool.QueryRow(ctx,
-				`INSERT INTO subdomains (base_domain_id, full_domain_name, subdomain_name, resolved)
-				 VALUES ($1, $2, $3, FALSE)
-				 ON CONFLICT DO NOTHING
-				 RETURNING subdomain_id`,
-				baseDomainID, pd.FullDomain, subdomainName).Scan(&subdomainID); err != nil {
-				// If no returning due to conflict, try select again
-				if err == pgx.ErrNoRows {
-					_ = dbPool.QueryRow(ctx,
-						`SELECT subdomain_id FROM subdomains WHERE base_domain_id = $1 AND full_domain_name = $2`,
-						baseDomainID, pd.FullDomain).Scan(&subdomainID)
-				} else {
-					return baseDomainID, 0, err
-				}
-			}
-		} else {
-			return baseDomainID, 0, err
-		}
+		return baseDomainID, 0, fmt.Errorf("upsert subdomain: %w", err)
 	}
-
 	return baseDomainID, subdomainID, nil
 }
 
@@ -814,8 +825,8 @@ func upsertDNSARecords(ctx context.Context, dbPool *db.Pool, subdomainID int64, 
 	// Upsert each IP into hosts, then insert dns_records (ON CONFLICT DO NOTHING via unique constraint)
 	for _, ip := range ips {
 		parsed := net.ParseIP(ip)
-		if parsed == nil || parsed.To4() == nil {
-			continue // skip non-IPv4
+		if parsed == nil {
+			continue
 		}
 		var hostID int64
 		if err := dbPool.QueryRow(ctx,
@@ -826,13 +837,17 @@ func upsertDNSARecords(ctx context.Context, dbPool *db.Pool, subdomainID int64, 
 			ip).Scan(&hostID); err != nil {
 			return err
 		}
-		// Insert DNS record for A
+		// Insert the matching A or AAAA record.
+		recordType := "AAAA"
+		if parsed.To4() != nil {
+			recordType = "A"
+		}
 		// unique key: (subdomain_id, record_type, record_target, host_id, record_priority, txt_value)
 		err := dbPool.Exec(ctx,
 			`INSERT INTO dns_records (subdomain_id, record_type, host_id)
-			 VALUES ($1, 'A', $2)
-			 ON CONFLICT DO NOTHING`,
-			subdomainID, hostID)
+				 VALUES ($1, $2, $3)
+				 ON CONFLICT DO NOTHING`,
+			subdomainID, recordType, hostID)
 		if err != nil {
 			return err
 		}
@@ -843,8 +858,10 @@ func upsertDNSARecords(ctx context.Context, dbPool *db.Pool, subdomainID int64, 
 }
 
 // getOrCreateHostAndService gets or creates a host and service in the database
-// Returns host_id and service_id
-func getOrCreateHostAndService(ctx context.Context, dbPool *db.Pool, ipAddress string, port int) (int64, int64, error) {
+// under the shared host/port advisory lock, using the run's write generation
+// so the placeholder row never overwrites a fresher observation.
+// Returns host_id and service_id.
+func getOrCreateHostAndService(ctx context.Context, dbPool *db.Pool, ipAddress string, port int, runGeneration int64) (int64, int64, error) {
 	// First, get or create the host
 	var hostID int64
 	err := dbPool.QueryRow(ctx,
@@ -857,14 +874,36 @@ func getOrCreateHostAndService(ctx context.Context, dbPool *db.Pool, ipAddress s
 		return 0, 0, fmt.Errorf("failed to get/create host: %w", err)
 	}
 
-	// Then, get or create the service
+	// Then, get or create the service under the same lock and generation
+	// contract as every other service write.
 	var serviceID int64
+	lockID := serviceLockID(hostID, port)
 	err = dbPool.QueryRow(ctx,
-		`INSERT INTO services (host_id, port, protocol, last_seen)
-		 VALUES ($1, $2, 'tcp', NOW())
-		 ON CONFLICT (host_id, port, protocol) DO UPDATE SET last_seen = NOW()
-		 RETURNING service_id`,
-		hostID, port).Scan(&serviceID)
+		`WITH locked AS (
+			SELECT pg_advisory_xact_lock($1)
+		), updated AS (
+			UPDATE services existing
+			SET last_seen = NOW(), write_generation = $4, inactive_at = NULL
+			FROM locked
+			WHERE existing.host_id = $2 AND existing.port = $3
+			  AND existing.write_generation <= $4
+			  AND NOT EXISTS (
+				SELECT 1 FROM services newer
+				WHERE newer.host_id = $2 AND newer.port = $3
+				  AND newer.write_generation > $4
+			  )
+			RETURNING existing.service_id
+		), inserted AS (
+			INSERT INTO services (host_id, port, protocol, last_seen, write_generation, inactive_at)
+			SELECT $2, $3, 'tcp', NOW(), $4, NULL
+			FROM locked
+			WHERE NOT EXISTS (SELECT 1 FROM services WHERE host_id = $2 AND port = $3)
+			RETURNING service_id
+		)
+		SELECT service_id FROM updated
+		UNION ALL SELECT service_id FROM inserted
+		LIMIT 1`,
+		lockID, hostID, port, runGeneration).Scan(&serviceID)
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to get/create service: %w", err)
 	}
@@ -888,13 +927,15 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 			 SELECT sd.full_domain_name
 			 FROM dns_records dr
 			 JOIN subdomains sd ON dr.subdomain_id = sd.subdomain_id
-			 WHERE dr.host_id = h.host_id
-			   AND dr.record_type = 'A'
+				 WHERE dr.host_id = h.host_id
+				   AND dr.inactive_at IS NULL
+				   AND dr.record_type IN ('A', 'AAAA')
 			 ORDER BY dr.last_resolved DESC
 			 LIMIT 1
 		 ) sd ON true
 		 WHERE s.port = $1
-		   AND s.last_seen > (NOW() - $2::interval)`
+			   AND s.last_seen > (NOW() - $2::interval)
+			   AND s.inactive_at IS NULL`
 		argIndex = 3
 	} else {
 		// For non-TLS or when not using domains, just get IP addresses
@@ -902,7 +943,8 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 		 FROM services s
 		 JOIN hosts h ON s.host_id = h.host_id
 		 WHERE s.port = $1
-		   AND s.last_seen > (NOW() - $2::interval)`
+			   AND s.last_seen > (NOW() - $2::interval)
+			   AND s.inactive_at IS NULL`
 		argIndex = 3
 	}
 
@@ -921,8 +963,9 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 			 SELECT sd.full_domain_name
 			 FROM dns_records dr
 			 JOIN subdomains sd ON dr.subdomain_id = sd.subdomain_id
-			 WHERE dr.host_id = h.host_id
-			   AND dr.record_type = 'A'
+				 WHERE dr.host_id = h.host_id
+				   AND dr.inactive_at IS NULL
+				   AND dr.record_type IN ('A', 'AAAA')
 			 ORDER BY dr.last_resolved DESC
 			 LIMIT 1
 		 ) sd ON true`,
@@ -931,8 +974,9 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 			 FROM dns_records dr
 			 JOIN subdomains sd ON dr.subdomain_id = sd.subdomain_id
 			 JOIN base_domains bd ON sd.base_domain_id = bd.base_domain_id
-			 WHERE dr.host_id = h.host_id
-			   AND dr.record_type = 'A'
+				 WHERE dr.host_id = h.host_id
+				   AND dr.inactive_at IS NULL
+				   AND dr.record_type IN ('A', 'AAAA')
 			   AND bd.tld = $%d
 			 ORDER BY dr.last_resolved DESC
 			 LIMIT 1
@@ -952,8 +996,9 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 			 FROM dns_records dr
 			 JOIN subdomains sd ON dr.subdomain_id = sd.subdomain_id
 			 JOIN base_domains bd ON sd.base_domain_id = bd.base_domain_id
-			 WHERE dr.host_id = h.host_id
-			   AND dr.record_type = 'A'
+				 WHERE dr.host_id = h.host_id
+				   AND dr.inactive_at IS NULL
+				   AND dr.record_type IN ('A', 'AAAA')
 			   AND bd.tld = $%d
 			 ORDER BY dr.last_resolved DESC
 			 LIMIT 1
@@ -998,9 +1043,10 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 			 SELECT sd.full_domain_name
 			 FROM dns_records dr
 			 JOIN subdomains sd ON dr.subdomain_id = sd.subdomain_id
-			 WHERE dr.host_id = h.host_id
-			   AND dr.record_type = 'A'
-			 ORDER BY dr.last_resolved DESC
+				 WHERE dr.host_id = h.host_id
+				   AND dr.record_type IN ('A', 'AAAA')
+				   AND dr.inactive_at IS NULL
+				 ORDER BY dr.last_resolved DESC
 			 LIMIT 1
 		 ) sd ON true
 		 WHERE`, 1)
@@ -1024,6 +1070,7 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 			WHERE s2.host_id = s.host_id 
 			AND s2.port = s.port 
 			AND s2.protocol = $%d
+			AND s2.inactive_at IS NULL
 		)`, argIndex)
 		args = append(args, targetProtocol)
 		argIndex++
@@ -1059,7 +1106,7 @@ func getTargets(ctx context.Context, dbPool *db.Pool, port int, targetProtocol s
 		if err := rows.Scan(&ipAddress, &portNum, &serviceID, &hostID, &targetName); err != nil {
 			return nil, nil, nil, err
 		}
-		key := fmt.Sprintf("%s:%d", ipAddress, portNum)
+		key := serviceKey(ipAddress, portNum)
 		serviceMap[key] = serviceID
 		hostIDMap[key] = hostID         // Store host_id for later use
 		targetNameMap[key] = targetName // Store target name (domain or IP)
@@ -1074,6 +1121,10 @@ type targetInfo struct {
 	serviceID  int64
 	key        string
 	targetName string // Domain name for TLS/HTTPS, IP address for others
+}
+
+func serviceKey(ip string, port int) string {
+	return net.JoinHostPort(ip, strconv.Itoa(port))
 }
 
 // runZGrab2Batch runs zgrab2 for a batch of targets and returns results
@@ -1103,7 +1154,7 @@ func runZGrab2Batch(ctx context.Context, protocol string, targets []targetInfo) 
 	// zgrab2 expects ip:port format, not ip,port
 	for i, target := range targets {
 		// zgrab2 input format: ip:port (colon-separated, not comma)
-		if _, err := fmt.Fprintf(tmpFile, "%s:%s\n", target.ip, target.port); err != nil {
+		if _, err := fmt.Fprintln(tmpFile, net.JoinHostPort(target.ip, target.port)); err != nil {
 			return nil, err
 		}
 		if i < 3 {
@@ -1158,11 +1209,11 @@ func runZGrab2Batch(ctx context.Context, protocol string, targets []targetInfo) 
 		defer close(stderrDone)
 		scanner := bufio.NewScanner(stderr)
 		for scanner.Scan() {
-			line := scanner.Text()
-			stderrBuf.WriteString(line)
+			// stderr lines may carry credentials/headers/protocol payloads; the
+			// buffered output is still available for the exit-code diagnostics
+			// below, but line content is not echoed to the log.
+			stderrBuf.WriteString(scanner.Text())
 			stderrBuf.WriteString("\n")
-			// Log stderr lines immediately for debugging
-			slog.Warn("ZGrab2 stderr", "line", line)
 		}
 	}()
 
@@ -1183,34 +1234,28 @@ func runZGrab2Batch(ctx context.Context, protocol string, targets []targetInfo) 
 
 		var result ZGrabResult
 		if err := json.Unmarshal([]byte(line), &result); err != nil {
-			linePreview := line
-			if len(linePreview) > 100 {
-				linePreview = linePreview[:100] + "..."
-			}
-			slog.Debug("Failed to parse JSON line", "line_num", lineCount, "error", err, "line_preview", linePreview)
+			slog.Debug("Failed to parse JSON line", "line_num", lineCount, "error", err, "bytes", len(line))
 			continue
 		}
 		if result.IP != "" {
 			results = append(results, result)
 			if len(results) <= 3 {
-				// Log the actual structure to verify we're parsing correctly
+				// Log the structure only; the raw line can carry credentials or
+				// protocol payloads.
 				dataKeys := make([]string, 0, len(result.Data))
 				for k := range result.Data {
 					dataKeys = append(dataKeys, k)
 				}
-				linePreview := line
-				if len(linePreview) > 200 {
-					linePreview = linePreview[:200] + "..."
-				}
-				slog.Info("ZGrab2 output result", "ip", result.IP, "port", result.Port, "data_keys", dataKeys, "raw_line_preview", linePreview)
+				slog.Info("ZGrab2 output result", "ip", result.IP, "port", result.Port, "data_keys", dataKeys, "raw_bytes", len(line))
 			}
 		} else {
 			slog.Debug("ZGrab2 result missing IP", "line_num", lineCount)
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		slog.Warn("Error reading zgrab2 stdout", "error", err)
+	stdoutErr := scanner.Err()
+	if stdoutErr != nil {
+		slog.Warn("Error reading zgrab2 stdout", "error", stdoutErr)
 	}
 
 	// Wait for command to finish
@@ -1226,17 +1271,21 @@ func runZGrab2Batch(ctx context.Context, protocol string, targets []targetInfo) 
 	<-stderrDone
 	stderrOutput := strings.TrimSpace(stderrBuf.String())
 	if stderrOutput != "" {
-		slog.Warn("ZGrab2 stderr output", "output", stderrOutput)
+		slog.Warn("ZGrab2 produced stderr output", "bytes", len(stderrOutput))
 	}
 
 	slog.Info("ZGrab2 completed", "exit_code", exitCode, "stdout_lines", lineCount, "results", len(results), "targets_sent", len(targets))
 
 	if exitCode != 0 {
-		slog.Warn("ZGrab2 exited with non-zero code", "exit_code", exitCode, "protocol", protocol, "targets", len(targets), "stderr", stderrOutput)
+		slog.Warn("ZGrab2 exited with non-zero code", "exit_code", exitCode, "protocol", protocol, "targets", len(targets), "stderr_bytes", len(stderrOutput))
+		return results, fmt.Errorf("zgrab2 %s exited with code %d", protocol, exitCode)
+	}
+	if stdoutErr != nil {
+		return results, fmt.Errorf("read zgrab2 output: %w", stdoutErr)
 	}
 
 	if len(results) == 0 && lineCount == 0 {
-		slog.Warn("ZGrab2 returned no output", "protocol", protocol, "targets", len(targets), "exit_code", exitCode, "stderr", stderrOutput)
+		slog.Warn("ZGrab2 returned no output", "protocol", protocol, "targets", len(targets), "exit_code", exitCode, "stderr_bytes", len(stderrOutput))
 	}
 
 	return results, nil
@@ -1268,16 +1317,15 @@ func extractBannerData(result *ZGrabResult, protocol string) bannerData {
 	// Log RAW response from zgrab2 for debugging - this shows us the actual structure
 	// Only log first 5 results to avoid spam, but this is critical for debugging
 	if atomic.AddInt64(&rawResponseLogCount, 1) <= 5 {
-		if rawJSON, err := json.MarshalIndent(result.Data, "", "  "); err == nil {
-			// Truncate if too long (limit to 5000 chars)
-			jsonStr := string(rawJSON)
-			// if len(jsonStr) > 5000 {
-			// 	jsonStr = jsonStr[:5000] + "\n... (truncated)"
-			// }
-			slog.Info("RAW zgrab2 response", "ip", result.IP, "port", result.Port, "protocol", protocol, "raw_json", jsonStr)
-		} else {
-			slog.Warn("Failed to marshal raw response", "ip", result.IP, "port", result.Port, "error", err)
+		dataKeys := make([]string, 0, len(result.Data))
+		for k := range result.Data {
+			dataKeys = append(dataKeys, k)
 		}
+		dataBytes := 0
+		if rawJSON, err := json.Marshal(result.Data); err == nil {
+			dataBytes = len(rawJSON)
+		}
+		slog.Info("ZGrab2 response received", "ip", result.IP, "port", result.Port, "protocol", protocol, "data_keys", dataKeys, "data_bytes", dataBytes)
 	}
 
 	// Log what we're working with for debugging
@@ -1360,16 +1408,14 @@ func extractBannerData(result *ZGrabResult, protocol string) bannerData {
 		}
 		slog.Info("Processing HTTP/HTTPS protocol", "ip", result.IP, "port", result.Port, "protocol", protocolLower, "hasResult", hasResult, "resultData_keys", resultDataKeys)
 
-		// DEBUG: Log full resultData structure for debugging (first few only)
+		// DEBUG: Log resultData structure metadata only; full JSON can carry
+		// credentials or protocol payloads.
 		if atomic.AddInt64(&rawResponseLogCount, 1) <= 3 {
-			if rawJSON, err := json.MarshalIndent(resultData, "", "  "); err == nil {
-				jsonStr := string(rawJSON)
-				// Limit to 10000 chars for readability
-				if len(jsonStr) > 10000 {
-					jsonStr = jsonStr[:10000] + "\n... (truncated)"
-				}
-				slog.Info("DEBUG: Full HTTP/HTTPS resultData structure", "ip", result.IP, "port", result.Port, "resultData_json", jsonStr)
+			resultDataBytes := 0
+			if rawJSON, err := json.Marshal(resultData); err == nil {
+				resultDataBytes = len(rawJSON)
 			}
+			slog.Info("DEBUG: HTTP/HTTPS resultData structure", "ip", result.IP, "port", result.Port, "resultData_keys", resultDataKeys, "resultData_bytes", resultDataBytes)
 		}
 
 		if hasResult {
@@ -1377,25 +1423,10 @@ func extractBannerData(result *ZGrabResult, protocol string) bannerData {
 			if !hasResponse {
 				// Log what keys are available in resultData
 				slog.Info("HTTP/HTTPS result missing 'response' key", "ip", result.IP, "port", result.Port, "resultData_keys", resultDataKeys)
-				// DEBUG: Show what's actually in resultData
+				// DEBUG: log field types/keys only, never values.
 				if atomic.LoadInt64(&rawResponseLogCount) <= 3 {
 					for key, val := range resultData {
-						valType := fmt.Sprintf("%T", val)
-						valPreview := ""
-						if str, ok := val.(string); ok {
-							if len(str) > 100 {
-								valPreview = str[:100] + "..."
-							} else {
-								valPreview = str
-							}
-						} else if m, ok := val.(map[string]interface{}); ok {
-							keys := make([]string, 0, len(m))
-							for k := range m {
-								keys = append(keys, k)
-							}
-							valPreview = fmt.Sprintf("map with keys: %v", keys)
-						}
-						slog.Info("DEBUG: resultData field", "key", key, "type", valType, "preview", valPreview)
+						slog.Info("DEBUG: resultData field", "key", key, "type", fmt.Sprintf("%T", val))
 					}
 				}
 			}
@@ -1480,16 +1511,14 @@ func extractBannerData(result *ZGrabResult, protocol string) bannerData {
 					responseKeys = append(responseKeys, k)
 				}
 
-				// DEBUG: Log full response structure for debugging (first few only)
+				// DEBUG: log response structure metadata only; full JSON can
+				// carry credentials or protocol payloads.
 				if atomic.LoadInt64(&rawResponseLogCount) <= 3 {
-					if rawJSON, err := json.MarshalIndent(response, "", "  "); err == nil {
-						jsonStr := string(rawJSON)
-						// Limit to 10000 chars for readability
-						if len(jsonStr) > 10000 {
-							jsonStr = jsonStr[:10000] + "\n... (truncated)"
-						}
-						slog.Info("DEBUG: Full HTTP response object structure", "ip", result.IP, "port", result.Port, "response_json", jsonStr)
+					responseBytes := 0
+					if rawJSON, err := json.Marshal(response); err == nil {
+						responseBytes = len(rawJSON)
 					}
+					slog.Info("DEBUG: HTTP response object structure", "ip", result.IP, "port", result.Port, "response_keys", responseKeys, "response_bytes", responseBytes)
 				}
 
 				// Try different field names in order of likelihood (zgrab2 HTTP module typically uses "body_text")
@@ -1514,11 +1543,7 @@ func extractBannerData(result *ZGrabResult, protocol string) bannerData {
 							if v != "" {
 								bodyStr = v
 								found = true
-								firstChars := v
-								if len(v) > 100 {
-									firstChars = v[:100] + "..."
-								}
-								slog.Info("Found HTTP body/HTML in field (string)", "field", key, "ip", result.IP, "port", result.Port, "len", len(v), "first_100_chars", firstChars)
+								slog.Info("Found HTTP body/HTML in field (string)", "field", key, "ip", result.IP, "port", result.Port, "len", len(v))
 								break
 							} else {
 								slog.Info("DEBUG: Field exists but is empty string", "field", key, "ip", result.IP, "port", result.Port)
@@ -1527,11 +1552,7 @@ func extractBannerData(result *ZGrabResult, protocol string) bannerData {
 							if len(v) > 0 {
 								bodyStr = string(v)
 								found = true
-								firstChars := string(v)
-								if len(v) > 100 {
-									firstChars = string(v[:100]) + "..."
-								}
-								slog.Info("Found HTTP body/HTML in field (bytes)", "field", key, "ip", result.IP, "port", result.Port, "len", len(v), "first_100_chars", firstChars)
+								slog.Info("Found HTTP body/HTML in field (bytes)", "field", key, "ip", result.IP, "port", result.Port, "len", len(v))
 								break
 							} else {
 								slog.Info("DEBUG: Field exists but is empty bytes", "field", key, "ip", result.IP, "port", result.Port)
@@ -1661,56 +1682,21 @@ func extractBannerData(result *ZGrabResult, protocol string) bannerData {
 					// Log extraction at INFO level for verification (first few results)
 					// This confirms the full HTML body is being extracted and saved
 					if atomic.AddInt64(&httpBodyLogCount, 1) <= 10 {
-						firstChars := bodyStr
-						if len(bodyStr) > 200 {
-							firstChars = bodyStr[:200] + "..."
-						}
-						lastChars := ""
-						if len(bodyStr) > 200 {
-							lastChars = "..." + bodyStr[len(bodyStr)-100:]
-						}
 						slog.Info("Extracted HTTP body/HTML (full content saved)",
 							"ip", result.IP,
 							"port", result.Port,
 							"body_len", len(bodyStr),
 							"is_html", isHTML,
-							"first_200_chars", firstChars,
-							"last_100_chars", lastChars,
 							"note", "Full HTML document saved to http_body_raw column")
 					}
 				} else {
-					// Log available keys for debugging (first few at INFO level)
-					// Sample a few key-value pairs for debugging
-					sample := make(map[string]interface{})
-					count := 0
+					// Log available keys/field types only; values can carry
+					// credentials or protocol payloads.
+					fieldTypes := make(map[string]string, len(response))
 					for k, v := range response {
-						if count >= 5 {
-							break
-						}
-						// Convert value to string representation
-						switch val := v.(type) {
-						case string:
-							if len(val) > 50 {
-								sample[k] = val[:50] + "..."
-							} else {
-								sample[k] = val
-							}
-						case []byte:
-							if len(val) > 50 {
-								sample[k] = fmt.Sprintf("<bytes:%d>", len(val))
-							} else {
-								sample[k] = string(val)
-							}
-						default:
-							sample[k] = fmt.Sprintf("%T", val)
-						}
-						count++
+						fieldTypes[k] = fmt.Sprintf("%T", v)
 					}
-					sampleJSON := "failed to marshal"
-					if sampleBytes, err := json.Marshal(sample); err == nil {
-						sampleJSON = string(sampleBytes)
-					}
-					slog.Info("HTTP body not found - debugging", "ip", result.IP, "port", result.Port, "response_keys", responseKeys, "response_sample", sampleJSON)
+					slog.Info("HTTP body not found - debugging", "ip", result.IP, "port", result.Port, "response_keys", responseKeys, "response_field_types", fieldTypes)
 				}
 
 				// Extract TLS certificate information if available
@@ -2173,6 +2159,7 @@ type grabResult struct {
 	httpBodyRaw    string
 	certificate    string
 	metadata       map[string]interface{}
+	runGeneration  int64
 }
 
 // serviceUpsertItem holds one pending services write plus how many times it's
@@ -2189,26 +2176,29 @@ type serviceUpsertItem struct {
 	metadataJSON   []byte
 	certificate    string
 	attempts       int
+	runGeneration  int64
 }
 
-// serviceLockID derives a stable advisory-lock key for a (host_id, port) pair,
-// mirroring the resolver's ipToLockID pattern.
+// serviceLockID is retained as a local alias for callers/tests while the
+// actual key implementation lives in the shared database package.
 func serviceLockID(hostID int64, port int) int64 {
-	hash := md5.Sum([]byte(fmt.Sprintf("%d:%d", hostID, port)))
-	return int64(binary.BigEndian.Uint64(hash[:8]))
+	return db.ServiceLockID(hostID, port)
 }
 
-const insertServiceSQL = `INSERT INTO services (host_id, port, protocol, banner_raw, software, version, http_status_code, http_body_raw, certificate, metadata, last_seen)
-	VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7, NULLIF($8, ''), NULLIF($9, ''), $10, NOW())
+const insertServiceSQL = `INSERT INTO services (host_id, port, protocol, banner_raw, software, version, http_status_code, http_body_raw, certificate, metadata, last_seen, write_generation, inactive_at)
+	VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7, NULLIF($8, ''), NULLIF($9, ''), $10, NOW(), $11, NULL)
 	ON CONFLICT (host_id, port, protocol) DO UPDATE SET
-		banner_raw = COALESCE(NULLIF(EXCLUDED.banner_raw, ''), services.banner_raw),
-		software = COALESCE(NULLIF(EXCLUDED.software, ''), services.software),
-		version = COALESCE(NULLIF(EXCLUDED.version, ''), services.version),
-		http_status_code = COALESCE(EXCLUDED.http_status_code, services.http_status_code),
-		http_body_raw = COALESCE(NULLIF(EXCLUDED.http_body_raw, ''), services.http_body_raw),
-		certificate = COALESCE(NULLIF(EXCLUDED.certificate, ''), services.certificate),
-		metadata = COALESCE(EXCLUDED.metadata, services.metadata),
-		last_seen = NOW()`
+		banner_raw = EXCLUDED.banner_raw,
+		software = EXCLUDED.software,
+		version = EXCLUDED.version,
+		http_status_code = EXCLUDED.http_status_code,
+		http_body_raw = EXCLUDED.http_body_raw,
+		certificate = EXCLUDED.certificate,
+		metadata = EXCLUDED.metadata,
+		last_seen = NOW(),
+		write_generation = EXCLUDED.write_generation,
+		inactive_at = NULL
+	WHERE services.write_generation <= EXCLUDED.write_generation`
 
 // upsertService replaces any existing row for (host_id, port) that has a
 // different protocol (e.g. the scanner's generic 'tcp' placeholder becoming
@@ -2216,7 +2206,10 @@ const insertServiceSQL = `INSERT INTO services (host_id, port, protocol, banner_
 // The delete and insert run inside one explicit transaction guarded by a
 // pg_advisory_xact_lock keyed on (host_id, port), so two grabber processes
 // running different --protocol values against overlapping targets can't
-// race each other's delete against the other's insert.
+// race each other's delete against the other's insert. Both statements are
+// also conditional on the run's write generation: a delayed older run can
+// never delete or overwrite a row written by a newer run. A no-op result
+// (stale write) is committed as success, not retried.
 func upsertService(ctx context.Context, dbPool *db.Pool, item serviceUpsertItem) error {
 	tx, err := dbPool.Begin(ctx)
 	if err != nil {
@@ -2230,8 +2223,15 @@ func upsertService(ctx context.Context, dbPool *db.Pool, item serviceUpsertItem)
 	}
 
 	if _, err := tx.Exec(ctx,
-		`DELETE FROM services WHERE host_id = $1 AND port = $2 AND protocol != $3`,
-		item.hostID, item.port, item.protocol,
+		`DELETE FROM services old
+		 WHERE old.host_id = $1 AND old.port = $2 AND old.protocol != $3
+		   AND old.write_generation <= $4
+		   AND NOT EXISTS (
+			   SELECT 1 FROM services newer
+			   WHERE newer.host_id = $1 AND newer.port = $2
+				 AND newer.write_generation > $4
+		   )`,
+		item.hostID, item.port, item.protocol, item.runGeneration,
 	); err != nil {
 		return fmt.Errorf("delete old protocol row: %w", err)
 	}
@@ -2239,6 +2239,7 @@ func upsertService(ctx context.Context, dbPool *db.Pool, item serviceUpsertItem)
 	if _, err := tx.Exec(ctx, insertServiceSQL,
 		item.hostID, item.port, item.protocol, item.banner, item.software, item.version,
 		item.httpStatusCode, item.httpBodyRaw, item.certificate, item.metadataJSON,
+		item.runGeneration,
 	); err != nil {
 		return fmt.Errorf("upsert service: %w", err)
 	}
@@ -2246,7 +2247,7 @@ func upsertService(ctx context.Context, dbPool *db.Pool, item serviceUpsertItem)
 	return tx.Commit(ctx)
 }
 
-func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabResult, wg *sync.WaitGroup) {
+func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabResult, wg *sync.WaitGroup, runGeneration int64, ingestionFailed *atomic.Bool) {
 	defer wg.Done()
 
 	const batchSize = 5
@@ -2262,46 +2263,90 @@ func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabRe
 	// flush applies every pending item, requeuing ones that fail (up to
 	// maxAttempts) instead of discarding them - a transient DB error
 	// shouldn't silently lose a freshly-grabbed banner/cert/software result.
-	flush := func(reason string) {
+	var recordGrabberFailure func(serviceUpsertItem, error, string)
+	flush := func(flushCtx context.Context, reason string) {
 		if len(pending) == 0 {
 			return
 		}
-		var retry []serviceUpsertItem
-		failed := 0
-		for _, item := range pending {
-			if err := upsertService(ctx, dbPool, item); err != nil {
-				failed++
-				item.attempts++
-				if item.attempts >= maxAttempts {
-					slog.Error("Dropping service update after repeated failures",
-						"host_id", item.hostID, "port", item.port, "protocol", item.protocol,
-						"attempts", item.attempts, "error", err)
-					droppedCount++
+		for len(pending) > 0 {
+			var retry []serviceUpsertItem
+			failed := 0
+			for _, item := range pending {
+				if err := upsertService(flushCtx, dbPool, item); err != nil {
+					failed++
+					item.attempts++
+					if item.attempts >= maxAttempts || flushCtx.Err() != nil {
+						recordGrabberFailure(item, err, reason)
+						slog.Error("Service update preserved in failure sink after repeated failures",
+							"host_id", item.hostID, "port", item.port, "protocol", item.protocol,
+							"attempts", item.attempts, "error", err)
+						droppedCount++
+						continue
+					}
+					retry = append(retry, item)
 					continue
 				}
-				slog.Warn("Service update failed, will retry",
-					"host_id", item.hostID, "port", item.port, "protocol", item.protocol,
-					"attempts", item.attempts, "error", err)
-				retry = append(retry, item)
-				continue
+				savedCount++
 			}
-			savedCount++
+			if failed == 0 {
+				pending = nil
+				break
+			}
+			pending = retry
+			if len(pending) > 0 {
+				timer := time.NewTimer(time.Duration(pending[0].attempts) * 100 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-flushCtx.Done():
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			}
 		}
-		if failed > 0 {
-			slog.Error("Batch flush had failures", "reason", reason, "batch_size", len(pending), "failed", failed, "requeued", len(retry), "dropped", droppedCount)
-		} else {
-			slog.Info("Batch saved to database", "batch_size", len(pending), "total_saved", savedCount, "total_queued", count, "reason", reason)
-		}
-		pending = retry
+		slog.Info("Batch flush completed", "reason", reason, "total_saved", savedCount, "total_queued", count, "failures_recorded", droppedCount)
 		lastFlushTime = time.Now()
 	}
+
+	recordGrabberFailure = func(item serviceUpsertItem, cause error, reason string) {
+		ingestionFailed.Store(true)
+		payload, _ := json.Marshal(map[string]interface{}{
+			"banner": item.banner, "software": item.software, "version": item.version,
+			"http_status_code": item.httpStatusCode, "http_body_raw": item.httpBodyRaw,
+			"certificate": item.certificate, "metadata": json.RawMessage(item.metadataJSON),
+			"write_generation": item.runGeneration, "reason": reason,
+		})
+		sinkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := dbPool.Exec(sinkCtx, `INSERT INTO grabber_ingest_failures
+			(host_id, port, protocol, payload, error_message, attempts)
+			VALUES ($1, $2, $3, $4, $5, $6)`, item.hostID, item.port, item.protocol,
+			payload, cause.Error(), item.attempts); err != nil {
+			slog.Error("Failed to write grabber failure sink", "host_id", item.hostID, "port", item.port, "error", err)
+		}
+	}
+
+	flushPending := func(reason string) {
+		if ctx.Err() == nil {
+			flush(ctx, reason)
+			return
+		}
+		drainCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		flush(drainCtx, reason)
+	}
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+	shutdown := ctx.Done()
 
 	for {
 		select {
 		case result, ok := <-resultChan:
 			if !ok {
-				// Channel closed, immediately flush remaining batch and exit
-				flush("channel closed")
+				flushPending("channel closed")
 				slog.Info("Worker completed", "processed", count, "saved", savedCount, "dropped", droppedCount)
 				return
 			}
@@ -2329,6 +2374,7 @@ func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabRe
 				banner: result.banner, software: result.software, version: result.version,
 				httpStatusCode: result.httpStatusCode, httpBodyRaw: result.httpBodyRaw,
 				metadataJSON: metadataJSON, certificate: result.certificate,
+				runGeneration: runGeneration,
 			})
 			count++
 
@@ -2341,16 +2387,18 @@ func updateWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan grabRe
 			}
 
 			if shouldFlush {
-				flush("size/interval")
+				flushPending("size/interval")
 			} else if count%50 == 0 {
 				// Log progress every 50 items queued
 				slog.Debug("Batch progress", "queued", count, "current_batch_size", len(pending), "batch_threshold", batchSize, "time_since_last_flush", timeSinceLastFlush)
 			}
-		case <-ctx.Done():
-			// Context cancelled, immediately flush remaining batch and exit
-			flush("shutdown")
-			slog.Info("Worker shutdown", "processed", count, "saved", savedCount, "dropped", droppedCount)
-			return
+		case <-ticker.C:
+			flushPending("interval")
+		case <-shutdown:
+			// Keep draining results until the producer closes the channel. This
+			// prevents buffered results from being abandoned during shutdown.
+			shutdown = nil
+			flushPending("shutdown")
 		}
 	}
 }

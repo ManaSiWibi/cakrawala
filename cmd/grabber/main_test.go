@@ -97,6 +97,12 @@ func TestIsDomainName(t *testing.T) {
 	}
 }
 
+func TestServiceKeySupportsIPv6(t *testing.T) {
+	if got := serviceKey("2001:db8::1", 443); got != "[2001:db8::1]:443" {
+		t.Fatalf("serviceKey() = %q", got)
+	}
+}
+
 func TestExtractSoftwareFromBannerKnownPattern(t *testing.T) {
 	tests := map[string]string{
 		"SSH-2.0-OpenSSH_8.9":                 "OpenSSH",

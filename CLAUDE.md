@@ -4,14 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Cakrawala is a Shodan-like internet scanning service. It resolves domains, scans for open ports, grabs banners, and provides a query API. Go 1.24+ with PostgreSQL.
+Cakrawala is a Shodan-like internet scanning service. It resolves domains, scans for open ports, grabs banners, and provides a query API. Go 1.25+ with PostgreSQL.
 
 ## Common Commands
 
 ```bash
 # Setup
 go mod download
-psql $DATABASE_URL < migrations/schema.sql
+./migrate.sh
 
 # Build all binaries
 go build ./cmd/resolver && go build ./cmd/scanner && go build ./cmd/grabber && go build ./cmd/api

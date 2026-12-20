@@ -40,13 +40,27 @@ func main() {
 		Level: slog.LevelInfo,
 	}))
 	slog.SetDefault(logger)
+	if *workers <= 0 {
+		slog.Error("workers must be greater than zero")
+		os.Exit(2)
+	}
+	if *days < 0 {
+		slog.Error("days must not be negative")
+		os.Exit(2)
+	}
+	tr := strings.ToLower(strings.TrimSpace(*transport))
+	if tr != "tcp" && tr != "udp" {
+		slog.Error("Invalid transport; must be tcp or udp", "transport", *transport)
+		os.Exit(2)
+	}
 
 	ctx := context.Background()
 
 	// Initialize database
 	dbPool, err := db.NewPool(ctx)
 	if err != nil {
-		slog.Error("Failed to create database pool", "error", err)
+		// Wrapped database errors may carry DSN material; do not log the error value.
+		slog.Error("Failed to create database pool; check DATABASE_URL")
 		os.Exit(1)
 	}
 	defer dbPool.Close()
@@ -54,8 +68,8 @@ func main() {
 	// Test database connection before proceeding
 	slog.Info("Testing database connection...")
 	if err := dbPool.HealthCheck(ctx); err != nil {
-		slog.Error("Cannot connect to database", "error", err)
-		slog.Error("Please check your DATABASE_URL and ensure PostgreSQL is running")
+		// Do not log the error value: it may embed DSN or server diagnostics.
+		slog.Error("Cannot connect to database; check DATABASE_URL and PostgreSQL status")
 		os.Exit(1)
 	}
 	slog.Info("✓ Database connection successful")
@@ -71,18 +85,19 @@ func main() {
 		slog.Info("Host ID filter specified", "count", len(hostIDFilter))
 	}
 
-	// Get targets from database
-	slog.Info("Fetching targets from database", "days", *days, "rescan", *rescan, "ports", func() string {
-		if *ports != "" {
-			return *ports
-		}
-		return "full"
-	}(), "tld", *tldFilter)
-	if len(hostIDFilter) > 0 {
-		slog.Info("Filtering by host IDs", "host_ids", hostIDFilter)
+	// Claim one write-generation token before snapshotting targets. Every
+	// service write from this run is conditional on no newer token, so a
+	// delayed older run can never overwrite a newer observation.
+	runGeneration, err := dbPool.NextServiceWriteGeneration(ctx)
+	if err != nil {
+		slog.Error("Failed to allocate service write generation", "error", err)
+		os.Exit(1)
 	}
+	slog.Info("Allocated service write generation", "generation", runGeneration)
+
+	// Get targets from database
 	startTime := time.Now()
-	ipToHostID, err := getTargets(ctx, dbPool, *days, hostIDFilter, *rescan, *ports, *tldFilter)
+	ipToHostID, err := getTargets(ctx, dbPool, *days, hostIDFilter, *rescan, *ports, *tldFilter, tr)
 	if err != nil {
 		slog.Error("Failed to get targets", "error", err)
 		os.Exit(1)
@@ -113,20 +128,18 @@ func main() {
 		total:          int64(len(ipToHostID)),
 		hostsProcessed: make(map[int64]bool),
 	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	// Start ingestion workers
 	slog.Info("Starting ingestion workers", "count", *workers)
 	for i := 0; i < *workers; i++ {
 		wg.Add(1)
-		go ingestWorker(ctx, dbPool, resultChan, &wg, stats)
+		go ingestWorker(ctx, dbPool, resultChan, &wg, stats, runGeneration)
 	}
 
-	// Normalize / validate transport
-	tr := strings.ToLower(*transport)
-	if tr != "tcp" && tr != "udp" {
-		slog.Error("Invalid transport; must be tcp or udp", "transport", *transport)
-		os.Exit(1)
-	}
+	// Naabu reports each open port through both callbacks; queue it once.
+	dedup := &scanDedup{seen: make(map[scanResult]struct{})}
 
 	// Configure Naabu options
 	options := &runner.Options{
@@ -186,18 +199,18 @@ func main() {
 							slog.Warn("OnReceive: Channel closed, skipping result (expected during shutdown)", "ip", ipAddr, "port", portObj.Port, "panic", r)
 						}
 					}()
-					// Try to send with timeout to avoid blocking indefinitely
+					res := scanResult{hostID: hostID, port: int(portObj.Port), proto: portObj.Protocol.String()}
+					if !dedup.first(res) {
+						return
+					}
+					// Backpressure is intentional: a confirmed open port must not be
+					// discarded merely because database ingestion is briefly slower.
 					select {
-					case resultChan <- scanResult{
-						hostID: hostID,
-						port:   int(portObj.Port),
-						proto:  portObj.Protocol.String(),
-					}:
+					case resultChan <- res:
 						// Successfully sent
 						portsSent++
-					case <-time.After(100 * time.Millisecond):
-						// Channel might be full or closed - log and continue
-						slog.Warn("OnReceive: Timeout sending result to channel", "ip", ipAddr, "port", portObj.Port, "note", "Channel may be full or closed")
+					case <-scanCtx.Done():
+						slog.Debug("OnReceive: scan cancelled before result could be queued", "ip", ipAddr, "port", portObj.Port)
 					}
 				}()
 			}
@@ -249,18 +262,17 @@ func main() {
 							slog.Warn("Channel closed, skipping result (expected during shutdown)", "ip", hr.Host, "port", portObj.Port, "panic", r)
 						}
 					}()
-					// Try to send with timeout to avoid blocking indefinitely
+					res := scanResult{hostID: hostID, port: int(portObj.Port), proto: portObj.Protocol.String()}
+					if !dedup.first(res) {
+						return
+					}
+					// Apply lossless backpressure until the scan is cancelled.
 					select {
-					case resultChan <- scanResult{
-						hostID: hostID,
-						port:   int(portObj.Port),
-						proto:  portObj.Protocol.String(),
-					}:
+					case resultChan <- res:
 						// Successfully sent
 						portsSent++
-					case <-time.After(100 * time.Millisecond):
-						// Channel might be full or closed - log and continue
-						slog.Warn("Timeout sending result to channel", "ip", hr.Host, "port", portObj.Port, "note", "Channel may be full or closed")
+					case <-scanCtx.Done():
+						slog.Debug("Scan cancelled before result could be queued", "ip", hr.Host, "port", portObj.Port)
 					}
 				}()
 			}
@@ -325,10 +337,6 @@ func main() {
 	// Setup signal handling for graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	// Create a cancellable context for graceful shutdown
-	scanCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	// Run scan in goroutine so we can handle interrupts
 	// Add panic recovery to handle Naabu internal panics gracefully
@@ -744,6 +752,15 @@ func main() {
 	close(resultChan)
 	slog.Info("Waiting for ingestion workers to complete...")
 	wg.Wait()
+	_, _, ingestErrors := stats.getStats()
+	if ingestErrors > 0 {
+		slog.Error("Scanner ingestion was incomplete; skipping closed-service reconciliation", "failed_results", ingestErrors)
+		os.Exit(1)
+	}
+	if err := reconcileClosedServices(ctx, dbPool, ipToHostID, *ports, tr, runGeneration); err != nil {
+		slog.Error("Failed to reconcile closed services", "error", err)
+		os.Exit(1)
+	}
 
 	// Show final stats
 	duration := time.Since(scanStartTime)
@@ -764,7 +781,7 @@ func main() {
 		"errors", errors)
 }
 
-func getTargets(ctx context.Context, dbPool *db.Pool, days int, hostIDFilter []int64, rescan bool, ports string, tld string) (map[string]int64, error) {
+func getTargets(ctx context.Context, dbPool *db.Pool, days int, hostIDFilter []int64, rescan bool, ports, tld, transport string) (map[string]int64, error) {
 	// Build query with filters
 	query := `SELECT h.host_id, host(h.ip_address)
 		 FROM hosts h
@@ -788,7 +805,8 @@ func getTargets(ctx context.Context, dbPool *db.Pool, days int, hostIDFilter []i
 			JOIN subdomains s ON s.subdomain_id = dr.subdomain_id
 			JOIN base_domains bd ON bd.base_domain_id = s.base_domain_id
 			WHERE dr.host_id = h.host_id
-			  AND dr.record_type = 'A'
+			  AND dr.inactive_at IS NULL
+			  AND dr.record_type IN ('A', 'AAAA')
 			  AND bd.tld = $%d
 		)`, argIndex)
 		args = append(args, tld)
@@ -804,6 +822,10 @@ func getTargets(ctx context.Context, dbPool *db.Pool, days int, hostIDFilter []i
 			return nil, fmt.Errorf("failed to parse ports: %w", err)
 		}
 		if len(portList) > 0 {
+			protocolPredicate := `s.protocol <> 'udp'`
+			if transport == "udp" {
+				protocolPredicate = `s.protocol = 'udp'`
+			}
 			// Exclude hosts that already have services for ALL the specified ports
 			// We use NOT EXISTS to skip hosts where all requested ports already exist
 			// This allows scanning hosts that have some but not all of the requested ports
@@ -812,10 +834,11 @@ func getTargets(ctx context.Context, dbPool *db.Pool, days int, hostIDFilter []i
 				FROM services s 
 				WHERE s.host_id = h.host_id 
 				AND s.port = ANY($%d::int[])
-				AND s.protocol = 'tcp'
+				AND s.inactive_at IS NULL
+				AND %s
 				GROUP BY s.host_id
 				HAVING COUNT(DISTINCT s.port) = $%d
-			)`, argIndex, argIndex+1)
+			)`, argIndex, protocolPredicate, argIndex+1)
 			args = append(args, portList, len(portList))
 			argIndex += 2
 		}
@@ -840,6 +863,40 @@ func getTargets(ctx context.Context, dbPool *db.Pool, days int, hostIDFilter []i
 	}
 
 	return ipToHostID, rows.Err()
+}
+
+// reconcileClosedServices runs only after Naabu and every ingestion worker
+// completed successfully. Rows in the scanned scope that were not refreshed
+// by this generation are no longer part of the current service projection.
+func reconcileClosedServices(ctx context.Context, dbPool *db.Pool, targets map[string]int64, ports, transport string, generation int64) error {
+	hostIDs := make([]int64, 0, len(targets))
+	for _, hostID := range targets {
+		hostIDs = append(hostIDs, hostID)
+	}
+	if len(hostIDs) == 0 {
+		return nil
+	}
+	args := []interface{}{hostIDs, generation}
+	query := `UPDATE services SET inactive_at = NOW()
+		WHERE host_id = ANY($1::bigint[]) AND inactive_at IS NULL
+		  AND write_generation < $2`
+	if transport == "udp" {
+		query += ` AND protocol = 'udp'`
+	} else {
+		query += ` AND protocol <> 'udp'`
+	}
+	if ports != "" {
+		portList, err := parsePorts(ports)
+		if err != nil || len(portList) == 0 {
+			return fmt.Errorf("invalid reconciliation port scope %q", ports)
+		}
+		query += ` AND port = ANY($3::int[])`
+		args = append(args, portList)
+	}
+	if err := dbPool.Exec(ctx, query, args...); err != nil {
+		return fmt.Errorf("mark absent services inactive: %w", err)
+	}
+	return nil
 }
 
 // parseHostIDs parses a comma-separated string of host IDs into a slice of int64
@@ -926,88 +983,291 @@ func parsePorts(portsStr string) ([]int, error) {
 	return ports, nil
 }
 
+// scanResult carries one discovered host/port observation.
 type scanResult struct {
 	hostID int64
 	port   int
 	proto  string
 }
 
-func ingestWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan scanResult, wg *sync.WaitGroup, stats *statsCounter) {
+// scanDedup drops repeat observations of the same host/port/protocol. Naabu
+// delivers every open port twice (OnReceive when the response arrives, OnResult
+// when the host is finalized); queuing both made concurrent batches upsert the
+// same rows, which deadlocked on the per-service advisory lock.
+type scanDedup struct {
+	mu   sync.Mutex
+	seen map[scanResult]struct{}
+}
+
+// first reports whether r has not been seen before, and records it.
+func (d *scanDedup) first(r scanResult) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, dup := d.seen[r]; dup {
+		return false
+	}
+	d.seen[r] = struct{}{}
+	return true
+}
+
+// scanBatchItem keeps the original result alongside its retry count so every
+// statement can be accounted for independently of the other statements in a
+// pgx batch.
+type scanBatchItem struct {
+	result        scanResult
+	attempts      int
+	runGeneration int64
+	lastErr       error
+}
+
+const (
+	scannerBatchSize        = 100
+	scannerMaxBatchAttempts = 4
+	scannerRetryBaseDelay   = 100 * time.Millisecond
+	scannerRetryMaxDelay    = 2 * time.Second
+)
+
+// scannerServiceUpsertSQL acquires the same per-host/port transaction lock as
+// grabber before writing. Keeping lock acquisition and the write in one SQL
+// statement makes each scanner batch item safe when pgx runs statements with
+// separate implicit transactions. The WHERE NOT EXISTS guard makes a write
+// from an older run a no-op when a newer generation already owns the
+// (host_id, port) row; a zero RowsAffected result is a stale write, not an
+// error.
+const scannerServiceUpsertSQL = `WITH locked AS (
+	SELECT pg_advisory_xact_lock($1)
+), updated AS (
+	UPDATE services existing
+	SET last_seen = NOW(), write_generation = $5, inactive_at = NULL
+	FROM locked
+	WHERE existing.host_id = $2 AND existing.port = $3
+	  AND existing.write_generation <= $5
+	  AND NOT EXISTS (
+		SELECT 1 FROM services newer
+		WHERE newer.host_id = $2 AND newer.port = $3
+		  AND newer.write_generation > $5
+	  )
+	RETURNING existing.service_id
+)
+INSERT INTO services (host_id, port, protocol, last_seen, write_generation, inactive_at)
+	SELECT $2, $3, $4, NOW(), $5, NULL
+	FROM locked
+	WHERE NOT EXISTS (SELECT 1 FROM updated)
+	  AND NOT EXISTS (SELECT 1 FROM services existing WHERE existing.host_id = $2 AND existing.port = $3)
+	  AND NOT EXISTS (
+		SELECT 1 FROM services newer
+		WHERE newer.host_id = $2 AND newer.port = $3
+		  AND newer.write_generation > $5
+	)
+	ON CONFLICT (host_id, port, protocol) DO UPDATE SET
+		last_seen = NOW(),
+		write_generation = EXCLUDED.write_generation,
+		inactive_at = NULL
+	WHERE services.write_generation <= EXCLUDED.write_generation`
+
+func ingestWorker(ctx context.Context, dbPool *db.Pool, resultChan <-chan scanResult, wg *sync.WaitGroup, stats *statsCounter, runGeneration int64) {
 	defer wg.Done()
 
-	const batchSize = 100
-	batch := &pgx.Batch{}
+	pending := make([]scanBatchItem, 0, scannerBatchSize)
 	count := 0
 	savedCount := 0
 
-	insertSQL := `INSERT INTO services (host_id, port, protocol, last_seen)
-                  VALUES ($1, $2, $3, NOW())
-                  ON CONFLICT (host_id, port, protocol) DO UPDATE SET last_seen = NOW()`
+	flush := func(reason string) {
+		if len(pending) == 0 {
+			return
+		}
+		saved, terminalFailures := persistScanBatch(ctx, dbPool, pending, stats, reason)
+		savedCount += saved
+		if terminalFailures > 0 {
+			slog.Error("Scanner batch items failed after retries", "reason", reason, "failed", terminalFailures)
+		}
+		pending = pending[:0]
+	}
 
 	for result := range resultChan {
-		// Log first few results received by worker to debug
 		if count < 10 {
 			slog.Debug("Worker received result", "host_id", result.hostID, "port", result.port, "proto", result.proto, "worker_count", count+1)
 		}
-		batch.Queue(insertSQL, result.hostID, result.port, result.proto)
+		pending = append(pending, scanBatchItem{result: result, runGeneration: runGeneration})
 		count++
-		// Increment stats immediately when we receive a result
 		stats.incProcessed()
-		// Mark this host as processed
 		stats.markHostProcessed(result.hostID)
 
-		if batch.Len() >= batchSize {
-			slog.Info("Sending batch to database", "batch_size", batch.Len(), "worker_processed", count)
-			if err := sendBatch(ctx, dbPool, batch); err != nil {
-				slog.Error("Failed to send batch", "error", err, "batch_size", batch.Len())
-				stats.incErrors(int64(batch.Len()))
-			} else {
-				savedCount += batch.Len()
-				stats.addSaved(int64(batch.Len()))
-				slog.Info("Batch saved successfully", "batch_size", batch.Len(), "total_saved", savedCount)
-			}
-			batch = &pgx.Batch{}
+		if len(pending) >= scannerBatchSize {
+			slog.Info("Sending batch to database", "batch_size", len(pending), "worker_processed", count)
+			flush("size")
 		}
 	}
 
-	// Send remaining batch
-	if batch.Len() > 0 {
-		slog.Info("Flushing final batch to database", "batch_size", batch.Len(), "worker_processed", count)
-		if err := sendBatch(ctx, dbPool, batch); err != nil {
-			slog.Error("Failed to send final batch", "error", err, "batch_size", batch.Len())
-			stats.incErrors(int64(batch.Len()))
-		} else {
-			savedCount += batch.Len()
-			stats.addSaved(int64(batch.Len()))
-			slog.Info("Final batch saved successfully", "batch_size", batch.Len(), "total_saved", savedCount)
-		}
+	if len(pending) > 0 {
+		slog.Info("Flushing final batch to database", "batch_size", len(pending), "worker_processed", count)
+		flush("channel closed")
 	}
 
-	// Note: We don't call stats.addProcessed() here because we already called incProcessed() for each result
-	// This prevents double-counting
 	slog.Info("Worker completed", "processed", count, "saved", savedCount)
 }
 
-func sendBatch(ctx context.Context, dbPool *db.Pool, batch *pgx.Batch) error {
-	br := dbPool.SendBatch(ctx, batch)
-	defer br.Close()
+// classifyScanBatchResult maps one database result to one original item. It
+// deliberately does not stop at the first error: every failed item must be
+// retried or reported.
+func classifyScanBatchResult(items []scanBatchItem, statementErrors []error) (saved, failed []scanBatchItem) {
+	saved = make([]scanBatchItem, 0, len(items))
+	failed = make([]scanBatchItem, 0, len(items))
+	for i, item := range items {
+		if i < len(statementErrors) && statementErrors[i] == nil {
+			saved = append(saved, item)
+		} else {
+			failed = append(failed, item)
+		}
+	}
+	if len(statementErrors) == len(items) {
+		for i := range failed {
+			failed[i].lastErr = statementErrors[indexOfItem(items, failed[i])]
+		}
+	}
+	return saved, failed
+}
 
-	rowsAffected := 0
+func indexOfItem(items []scanBatchItem, want scanBatchItem) int {
+	for i, item := range items {
+		if item.result == want.result {
+			return i
+		}
+	}
+	return -1
+}
+
+// sendBatchResults consumes every result slot even after an individual
+// statement fails. A Close error makes otherwise-successful statements
+// uncertain, so they are conservatively retried instead of counted as saved.
+func sendBatchResults(ctx context.Context, dbPool *db.Pool, batch *pgx.Batch) []error {
+	results := make([]error, batch.Len())
+	br := dbPool.SendBatch(ctx, batch)
 	for i := 0; i < batch.Len(); i++ {
-		tag, err := br.Exec()
+		_, err := br.Exec()
+		results[i] = err
 		if err != nil {
 			slog.Error("Database batch exec error", "index", i, "error", err, "batch_size", batch.Len())
+		}
+	}
+	if err := br.Close(); err != nil {
+		slog.Error("Database batch close error", "error", err, "batch_size", batch.Len())
+		for i := range results {
+			if results[i] == nil {
+				results[i] = fmt.Errorf("batch close failed: %w", err)
+			}
+		}
+	}
+	return results
+}
+
+// sendBatch remains a small compatibility helper for callers that only need a
+// coarse error. Ingestion uses sendBatchResults so it can retain statement
+// boundaries and retry only failed items.
+func sendBatch(ctx context.Context, dbPool *db.Pool, batch *pgx.Batch) error {
+	results := sendBatchResults(ctx, dbPool, batch)
+	for i, err := range results {
+		if err != nil {
 			return fmt.Errorf("batch exec failed at index %d: %w", i, err)
 		}
-		rowsAffected += int(tag.RowsAffected())
 	}
-	slog.Debug("Batch executed", "rows_affected", rowsAffected, "batch_size", batch.Len())
-
-	if rowsAffected > 0 {
-		slog.Debug("Batch executed successfully", "rows_affected", rowsAffected, "batch_size", batch.Len())
-	}
-
 	return nil
+}
+
+func scannerRetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := scannerRetryBaseDelay
+	for i := 1; i < attempt && delay < scannerRetryMaxDelay; i++ {
+		delay *= 2
+	}
+	if delay > scannerRetryMaxDelay {
+		return scannerRetryMaxDelay
+	}
+	return delay
+}
+
+func waitScannerRetry(ctx context.Context, attempt int) error {
+	timer := time.NewTimer(scannerRetryDelay(attempt))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// recordScannerFailure durably records an item that exhausted its bounded
+// retries so operators can replay or reconcile it. A sink write failure is
+// logged but never blocks the scan; the item has already been dropped by the
+// retry policy.
+func recordScannerFailure(ctx context.Context, dbPool *db.Pool, item scanBatchItem, reason string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	msg := "unknown database error"
+	if item.lastErr != nil {
+		msg = item.lastErr.Error()
+	}
+	if err := dbPool.Exec(ctx,
+		`INSERT INTO scanner_ingest_failures (host_id, port, protocol, reason, error_message, attempts)
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		item.result.hostID, item.result.port, item.result.proto, reason, msg, item.attempts,
+	); err != nil {
+		slog.Error("Failed to record scanner failure", "host_id", item.result.hostID, "port", item.result.port, "error", err)
+	}
+}
+
+// persistScanBatch retries failed statements independently with bounded,
+// context-aware backoff. The saved count is incremented only for statements
+// whose Exec (and batch Close) succeeded.
+func persistScanBatch(ctx context.Context, dbPool *db.Pool, items []scanBatchItem, stats *statsCounter, reason string) (saved, terminalFailures int) {
+	pending := append([]scanBatchItem(nil), items...)
+	for len(pending) > 0 {
+		batch := &pgx.Batch{}
+		for _, item := range pending {
+			batch.Queue(scannerServiceUpsertSQL,
+				db.ServiceLockID(item.result.hostID, item.result.port),
+				item.result.hostID, item.result.port, item.result.proto, item.runGeneration)
+		}
+
+		statementErrors := sendBatchResults(ctx, dbPool, batch)
+		succeeded, failed := classifyScanBatchResult(pending, statementErrors)
+		if len(succeeded) > 0 {
+			saved += len(succeeded)
+			stats.addSaved(int64(len(succeeded)))
+		}
+		if len(failed) == 0 {
+			slog.Info("Batch saved successfully", "batch_size", len(succeeded), "total_saved", saved, "reason", reason)
+			break
+		}
+
+		next := make([]scanBatchItem, 0, len(failed))
+		for _, item := range failed {
+			item.attempts++
+			if item.attempts >= scannerMaxBatchAttempts || ctx.Err() != nil {
+				terminalFailures++
+				recordScannerFailure(ctx, dbPool, item, reason)
+				slog.Error("Scanner statement failed permanently", "host_id", item.result.hostID, "port", item.result.port, "protocol", item.result.proto, "attempts", item.attempts, "reason", reason)
+				continue
+			}
+			next = append(next, item)
+		}
+		if len(next) == 0 {
+			break
+		}
+		if err := waitScannerRetry(ctx, next[0].attempts); err != nil {
+			terminalFailures += len(next)
+			stats.incErrors(int64(len(next)))
+			return saved, terminalFailures
+		}
+		pending = next
+	}
+	if terminalFailures > 0 {
+		stats.incErrors(int64(terminalFailures))
+	}
+	return saved, terminalFailures
 }
 
 // statsCounter tracks scanning progress and statistics

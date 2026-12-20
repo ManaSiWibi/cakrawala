@@ -1,0 +1,465 @@
+{
+  "communities": {
+    "0": [
+      "addr",
+      "cmd_resolver_main",
+      "cmd_resolver_main_creatednsresolver",
+      "cmd_resolver_main_filternewdomains",
+      "cmd_resolver_main_filterrecentlyprocessed",
+      "cmd_resolver_main_go_context",
+      "cmd_resolver_main_go_mutex",
+      "cmd_resolver_main_go_statscounter",
+      "cmd_resolver_main_go_time",
+      "cmd_resolver_main_go_waitgroup",
+      "cmd_resolver_main_main",
+      "cmd_resolver_main_nullablestring",
+      "cmd_resolver_main_nullint64",
+      "cmd_resolver_main_nullstring",
+      "cmd_resolver_main_processdomain",
+      "cmd_resolver_main_processdomainwithretry",
+      "cmd_resolver_main_saveunresolveddomain",
+      "cmd_resolver_main_worker",
+      "duration",
+      "resolver",
+      "resolver_mxentry",
+      "resolver_nsentry",
+      "resolver_statscounter",
+      "resolver_statscounter_addips",
+      "resolver_statscounter_getstats",
+      "resolver_statscounter_incerrors",
+      "resolver_statscounter_incskipped",
+      "resolver_statscounter_incsuccess",
+      "resolver_statscounter_incunresolved",
+      "resolver_statscounter_maybelog"
+    ],
+    "1": [
+      "batchresults",
+      "cancelfunc",
+      "cmd_api_main",
+      "cmd_api_main_go_context",
+      "cmd_api_main_handledomaindetail",
+      "cmd_api_main_handledomains",
+      "cmd_api_main_handlehealth",
+      "cmd_api_main_handlehost",
+      "cmd_api_main_handlesearch",
+      "cmd_api_main_main",
+      "cmd_api_main_requestcontext",
+      "db_pool",
+      "db_pool_begin",
+      "db_pool_close",
+      "db_pool_exec",
+      "db_pool_healthcheck",
+      "db_pool_pool",
+      "db_pool_query",
+      "db_pool_queryrow",
+      "db_pool_sendbatch",
+      "handlerfunc",
+      "internal_db_pool",
+      "internal_db_pool_go_batch",
+      "internal_db_pool_go_context",
+      "internal_db_pool_newpool",
+      "request",
+      "row",
+      "rows",
+      "tx"
+    ],
+    "2": [
+      "cmd_grabber_main_extractbannerdata",
+      "cmd_grabber_main_extracthtmltitle",
+      "cmd_grabber_main_extractsoftwarefrombanner",
+      "cmd_grabber_main_extracttlsinfo",
+      "cmd_grabber_main_getdefaultport",
+      "cmd_grabber_main_getprotocolstoscan",
+      "cmd_grabber_main_test",
+      "cmd_grabber_main_test_go_t",
+      "cmd_grabber_main_test_testextractbannerdataemptydata",
+      "cmd_grabber_main_test_testextractbannerdatahttpstatusandserver",
+      "cmd_grabber_main_test_testextractbannerdatassh",
+      "cmd_grabber_main_test_testextracthtmltitle",
+      "cmd_grabber_main_test_testextracthtmltitlecaseinsensitive",
+      "cmd_grabber_main_test_testextracthtmltitlemissing",
+      "cmd_grabber_main_test_testextractsoftwarefrombannerempty",
+      "cmd_grabber_main_test_testextractsoftwarefrombannerfallsbacktofirstword",
+      "cmd_grabber_main_test_testextractsoftwarefrombannerknownpattern",
+      "cmd_grabber_main_test_testextracttlsinfobasic",
+      "cmd_grabber_main_test_testextracttlsinfoempty",
+      "cmd_grabber_main_test_testgetdefaultport",
+      "cmd_grabber_main_test_testgetprotocolstoscanall",
+      "cmd_grabber_main_test_testgetprotocolstoscancommaseparated",
+      "cmd_grabber_main_test_testgetprotocolstoscancommaseparateddedups",
+      "cmd_grabber_main_test_testgetprotocolstoscaninvalidprotocol",
+      "cmd_grabber_main_test_testgetprotocolstoscansingledefaultport",
+      "cmd_grabber_main_test_testgetprotocolstoscansingleexplicitport",
+      "cmd_grabber_main_test_testisdomainname"
+    ],
+    "3": [
+      "cmd_grabber_main",
+      "cmd_grabber_main_fetchsecuritytxt",
+      "cmd_grabber_main_getorcreatehostandservice",
+      "cmd_grabber_main_gettargets",
+      "cmd_grabber_main_go_context",
+      "cmd_grabber_main_go_waitgroup",
+      "cmd_grabber_main_isdomainname",
+      "cmd_grabber_main_main",
+      "cmd_grabber_main_processprotocol",
+      "cmd_grabber_main_runzgrab2batch",
+      "cmd_grabber_main_servicelockid",
+      "cmd_grabber_main_updateworker",
+      "cmd_grabber_main_upsertdnsarecords",
+      "cmd_grabber_main_upsertdomainandsubdomain",
+      "cmd_grabber_main_upsertservice",
+      "cmd_grabber_upsertservice_test",
+      "cmd_grabber_upsertservice_test_go_t",
+      "cmd_grabber_upsertservice_test_testupsertserviceconcurrentprotocolsnorace",
+      "cmd_grabber_upsertservice_test_testupsertservicereplacesoldprotocol",
+      "grabber_bannerdata",
+      "grabber_grabresult",
+      "grabber_protocolinfo",
+      "grabber_serviceupsertitem",
+      "grabber_targetinfo",
+      "parseddomain"
+    ],
+    "4": [
+      "internal_query_parser",
+      "internal_query_parser_parse",
+      "internal_query_parser_test",
+      "internal_query_parser_test_go_t",
+      "internal_query_parser_test_testbuildsqlasn",
+      "internal_query_parser_test_testbuildsqlcityandversionuseilike",
+      "internal_query_parser_test_testbuildsqlmultipleconditionsorderandplaceholders",
+      "internal_query_parser_test_testbuildsqlnoconditions",
+      "internal_query_parser_test_testbuildsqlsinglecondition",
+      "internal_query_parser_test_testparsecountryuppercased",
+      "internal_query_parser_test_testparseempty",
+      "internal_query_parser_test_testparsefields",
+      "internal_query_parser_test_testparsefreetext",
+      "internal_query_parser_test_testparseinvalidnumericskipped",
+      "internal_query_parser_test_testparsemultipleconditions",
+      "internal_query_parser_test_testparsequotedvaluewithspaces",
+      "internal_query_parser_test_testparseunknownfieldskipped",
+      "internal_query_parser_test_testtokenizequotedandplain",
+      "internal_query_parser_tokenize",
+      "query_condition",
+      "query_query",
+      "query_query_buildsql",
+      "query_query_hasconditions",
+      "query_query_validate"
+    ],
+    "5": [
+      "cmd_scanner_main",
+      "cmd_scanner_main_gettargets",
+      "cmd_scanner_main_go_batch",
+      "cmd_scanner_main_go_context",
+      "cmd_scanner_main_go_mutex",
+      "cmd_scanner_main_go_statscounter",
+      "cmd_scanner_main_go_time",
+      "cmd_scanner_main_go_waitgroup",
+      "cmd_scanner_main_ingestworker",
+      "cmd_scanner_main_main",
+      "cmd_scanner_main_sendbatch",
+      "scanner_scanresult",
+      "scanner_statscounter",
+      "scanner_statscounter_addprocessed",
+      "scanner_statscounter_addsaved",
+      "scanner_statscounter_gethostsprocessedcount",
+      "scanner_statscounter_getstats",
+      "scanner_statscounter_gettotal",
+      "scanner_statscounter_incerrors",
+      "scanner_statscounter_incprocessed",
+      "scanner_statscounter_markhostprocessed",
+      "scanner_statscounter_maybelog"
+    ],
+    "6": [
+      "b",
+      "geoip_enricher",
+      "geoip_enricher_close",
+      "geoip_enricher_enrich",
+      "geoip_geodata",
+      "geoip_ipinforecord",
+      "internal_geoip_enricher",
+      "internal_geoip_enricher_newenricher",
+      "internal_geoip_enricher_parseasn",
+      "internal_geoip_enricher_test",
+      "internal_geoip_enricher_test_benchmarkenrich",
+      "internal_geoip_enricher_test_go_t",
+      "internal_geoip_enricher_test_requireipinfodb",
+      "internal_geoip_enricher_test_testenrichipinfo",
+      "internal_geoip_enricher_test_testenrichunknownip",
+      "internal_geoip_enricher_test_testparseasn",
+      "ip",
+      "reader",
+      "tb"
+    ],
+    "7": [
+      "cmd_scanner_main_parsehostids",
+      "cmd_scanner_main_parseports",
+      "cmd_scanner_main_test",
+      "cmd_scanner_main_test_go_t",
+      "cmd_scanner_main_test_testparsehostids",
+      "cmd_scanner_main_test_testparsehostidsempty",
+      "cmd_scanner_main_test_testparsehostidsinvalid",
+      "cmd_scanner_main_test_testparsehostidstrimswhitespace",
+      "cmd_scanner_main_test_testparseportscommalist",
+      "cmd_scanner_main_test_testparseportsdeduplicates",
+      "cmd_scanner_main_test_testparseportsempty",
+      "cmd_scanner_main_test_testparseportsinvalidrange",
+      "cmd_scanner_main_test_testparseportslargerangeisfast",
+      "cmd_scanner_main_test_testparseportsmixedandsorted",
+      "cmd_scanner_main_test_testparseportsoutofrangefiltered",
+      "cmd_scanner_main_test_testparseportsrange",
+      "cmd_scanner_main_test_testparseportssingle",
+      "cmd_scanner_main_test_teststatscounterconcurrentincrement",
+      "cmd_scanner_main_test_teststatscountermarkhostprocesseddedups"
+    ],
+    "8": [
+      "cmd_resolver_main_iptolockid",
+      "cmd_resolver_main_parserecordtypes",
+      "cmd_resolver_main_readdomains",
+      "cmd_resolver_main_test",
+      "cmd_resolver_main_test_go_t",
+      "cmd_resolver_main_test_testiptolockiddeterministic",
+      "cmd_resolver_main_test_testiptolockiddiffersacrossips",
+      "cmd_resolver_main_test_testnullint64",
+      "cmd_resolver_main_test_testnullstring",
+      "cmd_resolver_main_test_testparserecordtypes",
+      "cmd_resolver_main_test_testparserecordtypesempty",
+      "cmd_resolver_main_test_testparserecordtypesnormalizescaseanddedups",
+      "cmd_resolver_main_test_testreaddomains",
+      "cmd_resolver_main_test_testreaddomainsmissingfile",
+      "cmd_resolver_main_test_teststatscounterconcurrency"
+    ],
+    "9": [
+      "cmd_grabber_zgrab2_lib",
+      "cmd_grabber_zgrab2_lib_convertscanresult",
+      "cmd_grabber_zgrab2_lib_getzgrab2scanner",
+      "cmd_grabber_zgrab2_lib_go_context",
+      "cmd_grabber_zgrab2_lib_runzgrab2batchlib",
+      "cmd_grabber_zgrab2_lib_scantargetwithzgrab2",
+      "grabber_zgrabresult",
+      "scanflags",
+      "scanner",
+      "scanstatus"
+    ],
+    "10": [
+      "internal_domain_parser_test",
+      "internal_domain_parser_test_go_t",
+      "internal_domain_parser_test_testissecondleveltld",
+      "internal_domain_parser_test_testisusstatecode",
+      "internal_domain_parser_test_testparsedomainbasic",
+      "internal_domain_parser_test_testparsedomainmultilevelsubdomain",
+      "internal_domain_parser_test_testparsedomainnil",
+      "internal_domain_parser_test_testparsedomainnormalizescaseandwhitespace",
+      "internal_domain_parser_test_testparsedomainsecondleveltlds",
+      "internal_domain_parser_test_testparsedomainwithsubdomain"
+    ],
+    "11": [
+      "cmd_migrate_main",
+      "cmd_migrate_main_apply",
+      "cmd_migrate_main_go_context",
+      "cmd_migrate_main_main",
+      "cmd_migrate_main_migrationfiles",
+      "cmd_migrate_main_migrationsdir",
+      "cmd_migrate_main_run",
+      "conn"
+    ],
+    "12": [
+      "host",
+      "internal_models_domain",
+      "internal_models_domain_go_time",
+      "models_basedomain",
+      "models_basedomainwithsubdomains",
+      "models_hostdetail",
+      "models_subdomain",
+      "service"
+    ],
+    "13": [
+      "internal_db_pool_envint",
+      "internal_db_pool_test",
+      "internal_db_pool_test_go_t",
+      "internal_db_pool_test_testenvintdefault",
+      "internal_db_pool_test_testenvintinvalidfallsbacktodefault",
+      "internal_db_pool_test_testenvintnonpositivefallsbacktodefault",
+      "internal_db_pool_test_testenvintvalid"
+    ],
+    "14": [
+      "concept:geoip-enrichment",
+      "concept:pipeline",
+      "concept:query-language",
+      "doc:CLAUDE.md",
+      "doc:README.md",
+      "doc:VERIFICATION_SUMMARY.md"
+    ],
+    "15": [
+      "domain_parseddomain",
+      "internal_domain_parser",
+      "internal_domain_parser_issecondleveltld",
+      "internal_domain_parser_isusstatecode",
+      "internal_domain_parser_parsedomain"
+    ],
+    "16": [
+      "internal_models_service",
+      "internal_models_service_go_time",
+      "models_service",
+      "models_serviceresult"
+    ],
+    "17": [
+      "migrate",
+      "migrate_sh__entry",
+      "reset_db",
+      "reset_db_sh__entry"
+    ],
+    "18": [
+      "internal_models_host",
+      "internal_models_host_go_time",
+      "models_host"
+    ],
+    "19": [
+      "setup_env",
+      "setup_env_database_url",
+      "setup_env_sh__entry"
+    ],
+    "20": [
+      "cmd_grabber_main_go_batch"
+    ],
+    "21": [
+      "pkg_github_com_cakrawala"
+    ]
+  },
+  "cohesion": {
+    "0": 0.1425287356321839,
+    "1": 0.1330049261083744,
+    "2": 0.17094017094017094,
+    "3": 0.16333333333333333,
+    "4": 0.18478260869565216,
+    "5": 0.15151515151515152,
+    "6": 0.17543859649122806,
+    "7": 0.25146198830409355,
+    "8": 0.2571428571428571,
+    "9": 0.3111111111111111,
+    "10": 0.35555555555555557,
+    "11": 0.39285714285714285,
+    "12": 0.35714285714285715,
+    "13": 0.5714285714285714,
+    "14": 0.4,
+    "15": 0.7,
+    "16": 0.6666666666666666,
+    "17": 0.5,
+    "18": 0.6666666666666666,
+    "19": 0.6666666666666666,
+    "20": 1.0,
+    "21": 1.0
+  },
+  "gods": [
+    {
+      "id": "db_pool",
+      "label": "Pool",
+      "degree": 31
+    },
+    {
+      "id": "internal_query_parser_parse",
+      "label": "Parse()",
+      "degree": 20
+    },
+    {
+      "id": "cmd_resolver_main_worker",
+      "label": "worker()",
+      "degree": 15
+    },
+    {
+      "id": "cmd_grabber_main_processprotocol",
+      "label": "processProtocol()",
+      "degree": 13
+    },
+    {
+      "id": "cmd_resolver_main_processdomainwithretry",
+      "label": "processDomainWithRetry()",
+      "degree": 13
+    },
+    {
+      "id": "cmd_resolver_main_main",
+      "label": "main()",
+      "degree": 12
+    },
+    {
+      "id": "cmd_scanner_main_ingestworker",
+      "label": "ingestWorker()",
+      "degree": 12
+    },
+    {
+      "id": "scanner_statscounter",
+      "label": "statsCounter",
+      "degree": 12
+    },
+    {
+      "id": "cmd_scanner_main_parseports",
+      "label": "parsePorts()",
+      "degree": 11
+    },
+    {
+      "id": "internal_db_pool_newpool",
+      "label": "NewPool()",
+      "degree": 11
+    }
+  ],
+  "surprises": [
+    {
+      "source": "main()",
+      "target": "Parse()",
+      "source_files": [
+        "cmd/api/main.go",
+        "internal/query/parser.go"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "handleSearch()",
+      "target": "Parse()",
+      "source_files": [
+        "cmd/api/main.go",
+        "internal/query/parser.go"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "main()",
+      "target": "NewPool()",
+      "source_files": [
+        "cmd/grabber/main.go",
+        "internal/db/pool.go"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "main()",
+      "target": "Parse()",
+      "source_files": [
+        "cmd/grabber/main.go",
+        "internal/query/parser.go"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "TestUpsertServiceReplacesOldProtocol()",
+      "target": "NewPool()",
+      "source_files": [
+        "cmd/grabber/upsertservice_test.go",
+        "internal/db/pool.go"
+      ],
+      "confidence": "INFERRED",
+      "relation": "calls",
+      "why": "inferred connection - not explicitly stated in source; connects across different repos/directories; bridges separate communities"
+    }
+  ],
+  "tokens": {
+    "input": 0,
+    "output": 0
+  }
+}
